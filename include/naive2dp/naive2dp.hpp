@@ -4,7 +4,9 @@
 #include "indexed.hpp"
 #include "naive.hpp"
 #include "numeric.hpp"
+#include "ordered.hpp"
 #include "parameter.hpp"
+#include "permutation.hpp"
 #include "recurrence.hpp"
 #include "tree.hpp"
 #include "tropical.hpp"
@@ -172,7 +174,7 @@ struct ProblemFor<std::vector<std::size_t>, Value> {
 template <class Input, class Value>
 using ProblemSpec = typename ProblemFor<Input, Value>::type;
 template <class F>
-using ModelIR = std::variant<LinearWordModel<F>, NumericModel<F>, IndexedWordModel<F>, IndexedNumericModel<F>,
+using ModelIR = std::variant<LinearWordModel<F>, NumericModel<F>, OrderedNumericModel<F>, IndexedWordModel<F>, IndexedNumericModel<F>,
                              TreeModel<F>, TropicalWordModel, TropicalNumericModel, RecurrenceModel<F>,
                              MultiRecurrenceModel<F>, ParametricWordModel<F>>;
 using Budget = detail::Budget;

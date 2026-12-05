@@ -1,7 +1,9 @@
 #pragma once
 
 #include "indexed.hpp"
+#include "ordered.hpp"
 #include "parameter.hpp"
+#include "permutation.hpp"
 #include "recurrence.hpp"
 #include "tree.hpp"
 #include "tropical.hpp"
@@ -97,6 +99,16 @@ int naive_numeric(const P& p, std::istream& in, std::ostream& out, bool runtime_
 template <class F>
 int naive_input(const NumericProblem<F>& p, std::istream& in, std::ostream& out) {
     return naive_numeric(p, in, out, p.runtime_modulus, p.output_modulus);
+}
+
+template <class F>
+int naive_input(const OrderedNumericProblem<F>& p, std::istream& in, std::ostream& out) {
+    return naive_numeric(p, in, out);
+}
+
+template <class F>
+int naive_input(const PermutationProblem<F>& p, std::istream& in, std::ostream& out) {
+    return naive_numeric(p, in, out);
 }
 
 inline int naive_input(const TropicalNumericProblem& p, std::istream& in, std::ostream& out) {

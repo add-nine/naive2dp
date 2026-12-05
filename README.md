@@ -1,10 +1,131 @@
 # naive2dp
 
-愚直解と入力仕様から DP のモデルを学習し、C++ の提出コードを生成するライブラリです。小さな入力で動く愚直解を用意し、文字集合や値域、入力サイズ、入出力形式を指定して使います。状態や遷移を手で記述する必要はありません。
+**小さな入力でしか動かない愚直解から DP を学習し、大きな入力を高速に解く C++ の提出コードを生成するライブラリです。**
 
-基本的な流れは、`problem.cpp` に問題を記述し、愚直解でサンプルを確認してから、提出用の `solver.cpp` を生成することです。以下のコマンド例は、特に断りがなければリポジトリのルートで実行します。
+全探索などの愚直解と、入力の種類・範囲を書くだけで使えます。DP の状態や遷移を自分で考える必要はありません。
 
-## 必要な環境
+```text
+problem.cpp ── 愚直解 naive(...) と問題の設定を書く
+   │
+   ├─ ./naive.sh … 愚直解をそのまま実行し、サンプルの答えを確認する
+   │
+   └─ ./learn.sh … 愚直解に小さな入力を何千回も問い合わせ、
+                   その答えを再現する DP を推定・検証する
+        │
+        ▼
+solver.cpp ── 提出用のソース。学習した DP の係数が埋め込まれている
+```
+
+> [!IMPORTANT]
+> naive2dp は、小さな入力で愚直解と一致することを確かめてからコードを出力します。通常は、すべての入力での正しさを証明するものではありません。対象外の問題でも、誤ったコードが出力されることがあります。提出前に[結果の信頼度](#結果の信頼度)を確認してください。
+
+## 目次
+
+1. [できることとできないこと](#できることとできないこと)
+2. [クイックスタート](#クイックスタート)
+3. [使い方](#使い方)
+4. [うまくいかないとき](#うまくいかないとき)
+5. [問題型リファレンス](#問題型リファレンス)
+6. [独自の入出力 Custom](#独自の入出力-custom)
+7. [答えの数値型](#答えの数値型)
+8. [学習の設定と結果](#学習の設定と結果)
+9. [ビルドと外部プロジェクトでの利用](#ビルドと外部プロジェクトでの利用)
+10. [生成コードに記録される情報](#生成コードに記録される情報)
+11. [学習のしくみ](#学習のしくみ)
+12. [ライセンス](#ライセンス)・[謝辞と参考資料](#謝辞と参考資料)
+
+---
+
+## できることとできないこと
+
+### 学習できる問題の条件
+
+naive2dp は愚直解のソースコードを解析しません。愚直解を「入力を受け取って答えを返す関数」として何度も呼び出し、得られた答えをすべて再現できる DP を探します。
+
+学習できるのは、選んだ問題型が扱う形の DP や漸化式を、小さなモデルで表せる問題です。入力の種類と答えの演算に応じて問題型を選びます。利用者が DP の状態や遷移を知っている必要はありません。
+
+文字列では文字ごとの遷移、数値列では値の多項式や大小比較を使う遷移、木では子の状態の結合、最小化・最大化では加算と min/max、数列では線形漸化式を学習します。
+
+生成コード全体で保持する値の数が一定であることは、共通の条件ではありません。例えば、添字付き DP は各状態に K ごとの値を持ち、比較学習は現れた値ごとに状態を保持する場合があります。扱える具体的な形と計算量は、[問題型リファレンス](#問題型リファレンス)で説明します。
+
+### できること
+
+| 問題の例 | 使う型 |
+|---|---|
+| `A`・`B` からなる文字列の部分列 `AB` の個数（mod 素数） | [`WordProblem`](#wordproblem) |
+| 0 以上 S 以下の整数のうち、桁和が 3 の倍数であるものの個数（S を数字列として扱う桁 DP） | [`WordProblem`](#wordproblem) |
+| 文字列が「`AB` を含み、`CC` を含まない」かの判定 | [`WordProblem`](#wordproblem)（`boolean_output`） |
+| 上のような数え上げを、mod を取らない正確な整数や、10^9 のように素数でない法で求める | [`IntegerWordProblem`](#integerwordproblem) |
+| `01` 列の隣り合う 2 文字を同時に反転して、すべて `0` にする最小回数 | [`TropicalWordProblem`](#tropicalwordproblem) |
+| 文字ごとに決まった値を持つとき、値の合計がちょうど K になる位置の選び方 | [`IndexedWordProblem`](#indexedwordproblem) |
+| `01` 列を P 進数として読んだ値 | [`ParametricWordProblem`](#parametricwordproblem) |
+| すべての `i < j` に対する `A_i × A_j` の和 | [`NumericProblem`](#numericproblem) |
+| 転倒数、山（`A_{i-1} < A_i > A_{i+1}`）の個数、狭義単調増加する部分列の個数 | [`OrderedNumericProblem`](#orderednumericproblem)・[`PermutationProblem`](#permutationproblem) |
+| 文字列や数列の、異なる部分列の個数（文字は数値に置き換える） | [`OrderedNumericProblem`](#一致と大小だけで答えが決まる問題) |
+| 隣り合わない要素を選んだときの和の最大値 | [`TropicalNumericProblem`](#tropicalnumericproblem) |
+| 和がちょうど K になる部分集合の個数 | [`IndexedNumericProblem`](#indexednumericproblem) |
+| 根付き木の独立集合の個数 | [`TreeProblem`](#treeproblem) |
+| `1` が隣り合わない長さ N の `01` 列の個数、カタラン数 | [`SequenceProblem`](#sequenceproblem) |
+| `(0, 0)` から `(N, M)` までの格子経路の数 | [`MultiSequenceProblem`](#multisequenceproblem) |
+| 文字列の一点更新と部分文字列の答えを求めるクエリ、文字列を 10^18 回繰り返したときの答え | `WordProblem` ＋ [Custom](#文字列型の追加機能-repeat-と-rangeproduct) |
+| 複数テストケース、到達不能なら `-1` を出力するなどの独自の入出力 | [Custom](#独自の入出力-custom) |
+
+### できないこと
+
+**そのまま愚直解に渡す型がないもの**
+
+- 木以外のグラフ、2 次元のグリッド
+- 長さの異なる複数の文字列・数列。長さが同じなら、[1 文字ずつ組にして 1 本の文字列](#複数の列を-1-本の文字列にまとめる)として扱えます。
+- 答えとして配列などを返す愚直解。各問い合わせの答えが 1 つなら、Custom で `evaluate` を繰り返し呼び出せます。ただし、文字列や数値列に対する `evaluate` は、呼ぶたびにその列を最初から計算し直します。文字列の型（`WordProblem`・`IntegerWordProblem`）では、[`RangeProduct`](#文字列型の追加機能-repeat-と-rangeproduct) を使うと部分文字列の答えを 1 回 O(d³ log N) で求められます。
+- 浮動小数点数を返す愚直解。有理数は `Rational` で厳密に扱えます。mod で出力する確率や期待値は `ModInt` で扱えます。
+
+**DP の形として学習できないもの**
+
+- 固定個数の状態で表せない文字列の DP（`WordProblem`）。任意長の回文判定や、上限のない括弧の深さを区別する問題などです。添字を生成関数に変換できる場合は `IndexedWordProblem` が候補になりますが、一般の区間 DP などを学習する機能ではありません。
+- 広い値域で、要素の剰余・偶奇・ビットや `2^{A_i}` など、低次の多項式で表せない形で値を使う数値列の DP（`NumericProblem`）
+- 値の大小関係だけで答えが決まっても、[2 つの形](#orderednumericproblem)のどちらでも表せない問題（`OrderedNumericProblem`・`PermutationProblem`）。例えば、部分列の中で隣り合わない要素の比較が必要な 132 パターンの個数、寄与の和ではなく最大値である最長増加部分列の長さ、値と位置を比べる順列の固定点の個数です。
+- 木の最小化・最大化、全方位木 DP
+- 定数係数または多項式係数の有限階の線形漸化式で表せない数列（例：分割数）
+- `IndexedNumericProblem` の[4 種類の形](#indexednumericproblem)以外の添字付き DP
+
+**生成コードの計算量に注意が必要なもの**
+
+- `IndexedWordProblem` の生成コードは、N と K の両方に比例する時間がかかります。
+- 係数が添字に依存する漸化式（`SequenceProblem`）の生成コードは、項を順に計算します。N の上限は既定で 10^7 です（`Options::max_recurrence_steps`）。
+
+### 結果の信頼度
+
+`./learn.sh` が成功すると、`solver.cpp` の 1 行目に `// naive2dp: Validated` のような学習結果が記録されます。
+
+| 状態 | 意味 |
+|---|---|
+| `Certified` | 宣言した入力の範囲をすべて検査した。または、宣言した状態数の上界を仮定して検証を完了した |
+| `Validated` | 問題型に応じた反例探索で、愚直解と一致した。検証していない入力での一致は保証されない |
+
+ほとんどの結果は `Validated` です。条件を満たさない問題の多くは学習に失敗しますが、**小さい入力にだけ合う誤ったモデルが `Validated` で出力されることもあります。**
+
+例えば、「`(` と `)` からなる文字列の部分列のうち、正しい括弧列になる位置の選び方」を、空の部分列も含めて数える問題を考えます。これには括弧の深さを区別する必要があり、[`WordProblem` の固定状態数という条件](#wordproblem)を満たしません。`ModInt<998244353>`、`alphabet = "()"`、`oracle_max_length = 12` と既定の `Options` で学習すると、6 状態のモデルが `Validated` になります。しかし、14 文字の `((((((()))))))` に対しては、正解 3432 のところ 3382 を返します。12 文字の `(((((())))))` でも、正解 924 のところ 923 を返します。全列挙で検証する件数には上限があり、この入力は検証されていませんでした。
+
+提出前に、次の確認をおすすめします。
+
+1. **サンプルで確認する。** 愚直解自体が誤っていると、生成コードも同じように誤ります。
+2. **学習範囲より大きい入力で、愚直解と比較する。** `oracle_max_length` より数文字長いランダムな入力で、`./naive` と生成コードの出力を比べます。
+
+   ```sh
+   # 例：A, B からなる長さ 16 のランダムな文字列で 100 回比較する
+   for i in $(seq 100); do
+       s=$(LC_ALL=C tr -dc 'AB' </dev/urandom | head -c 16)
+       [ "$(echo "16 $s" | ./naive)" = "$(echo "16 $s" | ./build/solver)" ] || echo "mismatch: $s"
+   done
+   ```
+
+3. **学習範囲を広げても状態数が変わらないか確かめる。** `oracle_max_length` を増やして生成し直したときに状態数が増え続けるなら、条件を満たさない問題の可能性が高いです。上の括弧の例では、12 で 6 状態、16 で 7 状態に増えます。状態数の確認方法は[学習結果を詳しく見る](#学習結果を詳しく見る)を参照してください。
+
+---
+
+## クイックスタート
+
+### 必要な環境
 
 - `<bits/stdc++.h>` と C++23 の `std::println` を利用できるコンパイラ・標準ライブラリ（GCC 15 で動作確認）
 - Boost のヘッダ
@@ -12,9 +133,7 @@
 - clang-format 23
 - Git、Bash
 
-ライブラリ本体は C++20 のヘッダで構成され、生成する提出コードは C++23 を使います。生成コードが使う ac-library は submodule に含まれています。Boost は環境にインストールしたものを使います。
-
-## 最初の実行
+ライブラリ本体は C++20 のヘッダで構成され、生成される提出コードは C++23 を使います。生成コードが使う ac-library は submodule に含まれています。Boost は環境にインストールしたものを使います。
 
 ### 取得とビルド設定
 
@@ -25,7 +144,7 @@ git submodule update --init third_party/ac-library
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-15
 ```
 
-`g++-15` は使用するコンパイラ名に置き換えてください。clang-format や Boost が見つからない場合は、最後のコマンドに次の設定を追加します。
+`g++-15` は、使用するコンパイラ名に置き換えてください。clang-format や Boost が見つからない場合は、最後のコマンドに次の設定を追加します。
 
 ```sh
 cmake -S . -B build \
@@ -33,24 +152,24 @@ cmake -S . -B build \
     -DCMAKE_PREFIX_PATH=/path/to/boost
 ```
 
-### 雛形を試す
+### サンプルを動かす
 
-同梱の [problem.cpp](problem.cpp) は、「文字列の部分列 `AB` の個数を 1000000007 で割った余り」を求める例です。
+同梱の [problem.cpp](problem.cpp) は、「文字列の部分列 `AB` の個数を 1000000007 で割った余り」を求める例です。以下のコマンドは、特に断りがなければリポジトリのルートで実行します。
+
+まず、愚直解を実行します。
 
 ```sh
 ./naive.sh
 ```
 
-ビルドが終わると入力待ちになります。次の入力を貼り付けてください。
+ビルドが終わると入力待ちになります。次の入力を貼り付けると、`4` が出力されます。
 
 ```text
 4
 AABB
 ```
 
-答えとして `4` が出力されます。`naive.sh` は実行ファイル `naive` も作るため、同じプログラムを試し直すときは `./naive` で起動できます。
-
-次に提出コードを生成します。
+次に、提出コードを生成して実行します。
 
 ```sh
 ./learn.sh
@@ -58,20 +177,26 @@ g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o build/solver
 printf '4\nAABB\n' | ./build/solver
 ```
 
-こちらも `4` を出力します。`learn.sh` は登録された愚直解に小さな入力を問い合わせてモデルを作るため、実行時に問題の入力を渡す必要はありません。提出するファイルは `solver.cpp` です。提出時には、生成済みのモデルで答えを計算します。
+こちらも `4` を出力します。`learn.sh` は愚直解に小さな入力を自動で問い合わせるため、問題の入力を渡す必要はありません。提出するファイルは `solver.cpp` です。
 
-| ファイル・ディレクトリ | 役割 |
+| ファイル | 役割 |
 |---|---|
-| `problem.cpp` | 利用者が編集する愚直解と問題設定 |
-| `naive` | サンプル確認用の愚直解の実行ファイル |
-| `solver.cpp` | 自動生成される提出用ソース |
-| `build/` | ビルドに使う作業ファイル |
+| `problem.cpp` | 利用者が編集する愚直解と問題の設定 |
+| `naive` | `naive.sh` が作る、愚直解の実行ファイル。2 回目以降は `./naive` で起動できる |
+| `solver.cpp` | `learn.sh` が作る提出用ソース |
+| `build/` | ビルドの作業ディレクトリ |
 
-`naive` と `solver.cpp` は各スクリプトの実行時に上書きされます。`build/` とあわせて Git の管理対象から除外しています。
+`naive` と `solver.cpp` は、各スクリプトの実行時に上書きされます。`build/` とあわせて、Git の管理対象から除外しています。
 
-## 新しい問題を記述する
+---
 
-`problem.cpp` の愚直解と設定を書き換えます。問題ごとに別のソースを作ることもできます。文字列の問題なら、次の形が基本です。
+## 使い方
+
+`problem.cpp` を書き換えて、自分の問題に使います。次の 5 つの手順で進めます。
+
+### 手順 1：愚直解を関数にする
+
+1 ケース分の入力を引数で受け取り、答えを返す関数を書きます。入力の読み込みと出力は、ライブラリが行います。
 
 ```cpp
 #include <bits/stdc++.h>
@@ -81,6 +206,7 @@ using namespace std;
 
 using F = naive2dp::ModInt<1000000007>;
 
+// 部分列 AB の個数を数える愚直解
 F naive(string_view s) {
     F answer(0);
     for (size_t i = 0; i < s.size(); ++i)
@@ -100,51 +226,101 @@ int main() {
 }
 ```
 
-`naive` は入力を引数で受け、答えを返す関数です。入出力処理は別に指定するため、この関数では標準入力・標準出力を使いません。既存の愚直解がある場合は、その計算部分を関数に取り出してください。
+愚直解は、次の条件を満たす必要があります。
 
-雛形と生成される提出コードは、`#include <bits/stdc++.h>` と `using namespace std;` を使います。標準ライブラリの型や関数は、`vector`・`string`・`cin`・`println` のように `std::` を省略して書けます。Custom の入出力処理でも同じように使えます。
+- **標準入出力を使わない。** 既存の愚直解がある場合は、計算部分を関数に取り出します。
+- **空の入力にも答える。** 学習では、空文字列や空の配列、`n = 0` も問い合わせます。
+- **学習範囲のすべての入力に答える。** `alphabet` の記号の任意の並び、`minimum` 以上 `maximum` 以下の任意の値の配列（重複や未整列を含む）などが渡されます。問題文の制約で現れない入力にも、一貫した答えを返してください。
+- **同じ入力には同じ答えを返す。** 乱択は使わないでください。
+- **小さい入力に対して十分速い。** 合計で数千〜数万回呼ばれます。`static` 変数でのメモ化も使えます。
 
-| 設定 | 指定する内容 |
+雛形と生成コードは `#include <bits/stdc++.h>` と `using namespace std;` を使うため、`std::` を省略して書けます。
+
+### 手順 2：問題型を選ぶ
+
+愚直解に何を渡すかと、答えの種類で型を選びます。型はすべて `naive2dp::` 名前空間にあります。
+
+```text
+愚直解に渡すものは？
+├─ 文字列 S
+│   ├─ 答えが最小値・最大値（到達不能もありうる） ……… TropicalWordProblem
+│   ├─ 答えが添字 K ごとに決まる（「和がちょうど K」など） … IndexedWordProblem<F>
+│   ├─ 全体で共通の整数 P も使う（基数・重みなど） ……… ParametricWordProblem<F>
+│   ├─ 正確な整数、または素数でない法で答える ………… IntegerWordProblem
+│   ├─ 文字の一致・大小だけで答えが決まる …………… OrderedNumericProblem<F>（文字を数値に置き換える）
+│   └─ 上記以外（mod 素数の数え上げ・判定） …………… WordProblem<F>
+├─ 数値の配列 A
+│   ├─ 1..N の順列しか受け付けない ………………………… PermutationProblem<F>
+│   ├─ 値の大小・等号関係だけで答えが決まる …………… OrderedNumericProblem<F>
+│   ├─ 答えが最小値・最大値 …………………………………… TropicalNumericProblem
+│   ├─ 答えが添字 K ごとに決まる ……………………………… IndexedNumericProblem<F>
+│   └─ 値の積や和で答えが決まる ……………………………… NumericProblem<F>
+├─ 根付き木 ……………………………………………………………… TreeProblem<F>
+├─ 整数 N だけ ……………………………………………………… SequenceProblem<F>
+└─ 整数の組 (N, M, ...) …………………………………………… MultiSequenceProblem<F>
+```
+
+入力に含まれる整数が、文字列の長さ N のように他の入力から分かる値なら、愚直解の引数に含める必要はありません。複数テストケースの `T` のように入出力だけに使う値は、[Custom](#独自の入出力-custom) で読み込みます。
+
+各型の詳細は[問題型リファレンス](#問題型リファレンス)を参照してください。
+
+### 手順 3：学習範囲と本番の範囲を設定する
+
+問題型に応じて、「学習中に愚直解へ渡す入力の範囲」と「本番の入力の範囲」を設定します。
+
+| 設定の例 | 意味 |
 |---|---|
-| `F` | 答えの数値型。例では 1000000007 を法とする剰余 |
-| `WordProblem<F>` | 入力が文字列で、答えの型が `F` であること |
-| `alphabet` | 入力に現れる全記号。`?` も現れるなら、例えば `"ABC?"` |
-| `oracle` | 小さな入力の答えを求める関数。この例では `naive` |
-| `oracle_max_length` | 学習中に愚直解へ渡してよい文字列の最大長 |
-| `max_length` | 解きたい問題の文字列の最大長 |
-| `io` | 実行時の入出力形式。省略すると `N S` |
+| `oracle_max_length`（木は `oracle_max_nodes`、数列は `oracle_max_index`） | 学習中に愚直解へ渡す入力の最大サイズ。1 回の問い合わせの大きさで、回数ではない |
+| `max_length`（木は `max_nodes`、数列は `max_index`） | 本番の入力の最大サイズ |
+| `alphabet`・`minimum`・`maximum`・`labels` | 入力に現れる記号や値の範囲。学習中は、この範囲の入力だけを問い合わせる |
 
-学習では空文字列や、指定した文字集合からなる様々な短い文字列も評価します。愚直解はそれらに対して答えを返せるようにし、同じ引数には同じ答えを返してください。`oracle_max_length` は1回の問い合わせの入力サイズであり、問い合わせ回数ではありません。
+すべての型が同じメンバを持つわけではありません。例えば `TropicalNumericProblem` には `max_length` がありません。各型の設定例を参照してください。
 
-### 文字列の入力形式を選ぶ
+`oracle_max_length` は、型ごとの既定値（多くは 6〜12）から始めます。
 
-`N S` が与えられる場合は、`main` の問題設定に次を追加します。これは既定値なので、省略しても同じ動作です。
+- 学習に失敗して `Hankel query exceeds the oracle size limit` などと表示されたら、少しずつ増やします。
+- 時間切れになったら、愚直解を速くするか、値を減らします。
+- 成功した場合も、値を増やして状態数が変わらないことを確かめると安心です（[結果の信頼度](#結果の信頼度)）。
 
-```cpp
-problem.io = naive2dp::WordIO::LengthWord;
-```
-
-`S` のみが与えられる場合は、次を指定します。
-
-```cpp
-problem.io = naive2dp::WordIO::Word;
-```
-
-空白区切り・改行区切りのどちらでも読み込めます。どちらの形式でも、愚直解の引数は文字列だけです。複数テストケースや追加の入力項目がある場合は、[Custom 入出力](#custom-入出力)を参照してください。
-
-### ソースを指定して実行する
-
-両スクリプトの第1引数に、ソースの相対パス・絶対パスを指定できます。引数を省略すると、実行したディレクトリの `problem.cpp` を使います。
+### 手順 4：愚直解でサンプルを確認する
 
 ```sh
-./naive.sh a.cpp
-./learn.sh a.cpp
+./naive.sh
+```
 
+問題文のサンプル入力を貼り付け、期待出力と比べます。ファイルに保存した入力も使えます。
+
+```sh
+./naive < sample.in
+```
+
+標準の入力形式では、`./naive` は 1 ケースを処理して終了します。ソースを変更したら、`./naive.sh` でビルドし直してください。
+
+### 手順 5：提出コードを生成して確かめる
+
+```sh
+./learn.sh
+head -1 solver.cpp          # // naive2dp: Validated などと表示される
+g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o build/solver
+./build/solver < sample.in
+```
+
+答えの型が `Integer` や `Rational` で Boost が標準の include パスにない場合は、`-I/path/to/boost/include` も追加します。
+
+学習プログラムがモデルを得られずに終了すると、理由が標準エラー出力に表示され、`solver.cpp` は空になります。対処は[うまくいかないとき](#うまくいかないとき)を参照してください。
+
+成功したら、サンプルでの確認と、大きめの入力での比較を行ってから提出します（[結果の信頼度](#結果の信頼度)）。
+
+### ソースファイルを指定する
+
+両スクリプトの第 1 引数に、ソースの相対パスまたは絶対パスを指定できます。省略すると、実行したディレクトリの `problem.cpp` を使います。
+
+```sh
 ./naive.sh abc111/a.cpp
 ./learn.sh abc111/a.cpp
 ```
 
-例えば次のコマンドは、`work/a.cpp` を使い、`work/naive` と `work/solver.cpp` を作ります。
+`naive` と `solver.cpp` は、コマンドを実行したディレクトリに作られます。例えば次のコマンドは、`work/a.cpp` から `work/naive` と `work/solver.cpp` を作ります。
 
 ```sh
 cd /path/to/work
@@ -152,30 +328,506 @@ cd /path/to/work
 /path/to/naive2dp/learn.sh a.cpp
 ```
 
-ソースの相対パスと出力先は、コマンドを実行したディレクトリが基準です。ビルド用のファイルは、どこから実行してもライブラリの `build/` に置きます。
+ビルド用のファイルは、どこから実行してもライブラリの `build/` に置かれます。
 
-愚直解の出力を再確認するには `./naive` を起動し、入力を貼り付けます。ファイルに保存した入力も使えます。
+---
 
-```sh
-./naive < sample.in
+## うまくいかないとき
+
+`./learn.sh` が失敗すると、次のようなメッセージが表示されます。
+
+| 表示・症状 | 主な原因 | 対処 |
+|---|---|---|
+| `Hankel query exceeds the oracle size limit`（数値列では `numeric query exceeds ...`、木では `tree context exceeds ...`） | 学習に必要な入力が、各型の愚直解のサイズ上限より大きい。または、対象の形の DP が存在しない | `oracle_max_length` を少しずつ増やす。増やし続けても成功しない場合は、[対象外](#できないこと)の可能性が高い |
+| `learning/verification time budget exhausted` | 愚直解が遅い、または学習範囲が大きすぎる | 愚直解を速くする（メモ化など）、`oracle_max_length` を減らす、[`Options::time_limit`](#予算と検証の設定) を増やす |
+| `accounted memory budget exhausted`・`process resident memory budget exhausted` | メモリの予算（既定 512 MiB）を超えた | 学習範囲を減らす、`Options::memory_limit` を増やす |
+| `state budget exhausted`（`numeric state ...`・`tree state ...` を含む） | 状態数が `Options::max_states`（既定 512）の上限に達した | 型の選び方を見直すか上限を増やす。入力の上限を増やすたびに状態数が増え続けるなら、対象外の可能性がある |
+| `subsequence contributions need more than adjacent comparisons`・`adjacent comparisons do not determine the answer` | `OrderedNumericProblem`・`PermutationProblem` で、答えが[隣接比較・部分列の寄与](#orderednumericproblem)のどちらの形でも表せない | 対象外。答えが値そのものに依存するなら `NumericProblem` などを検討する |
+| `no recurrence passed validation ...` | `SequenceProblem` で、設定した階数・次数の範囲内に検証を通る漸化式が見つからない | `oracle_max_index` を増やし、`Options::max_recurrence_order`・`max_degree` を確認する。分割数のように、対象の漸化式で表せない数列は扱えない |
+| `oracle input ...: （例外の内容）` | 愚直解が例外を投げた | 空の入力を含め、学習範囲のすべての入力で答えを返すようにする |
+| `alphabet and oracle are required` | `alphabet` または `oracle` が未設定 | 設定を追加する |
+| `observed rank exceeds the declared dimension upper bound` | `dimension_bound` が実際の状態数より小さい | `dimension_bound` を外すか増やす |
+| `could not run clang-format` | clang-format が見つからない | CMake の `NAIVE2DP_CLANG_FORMAT` か、環境変数 `NAIVE2DP_CLANG_FORMAT` で指定する |
+| `./naive` で「独自の入力形式には run(problem, naive_main) で…」 | Custom の入出力なのに、愚直解用の入出力処理がない | [`run(problem, naive_main)`](#独自の入出力-custom) を使う |
+| `Validated` なのに、大きな入力で答えが合わない | 対象外の問題か、学習範囲が小さすぎる | `oracle_max_length` を増やして状態数の変化を見る（[結果の信頼度](#結果の信頼度)） |
+| 生成コードが `out_of_range` で終了する | 入力が `max_index` や P の範囲を超えた | 本番の範囲の設定を見直す |
+
+---
+
+## 問題型リファレンス
+
+### 一覧
+
+| 型 | 愚直解の形 | 学習できる DP | 生成コードの計算量 | 標準の入力形式 |
+|---|---|---|---|---|
+| [`WordProblem<F>`](#wordproblem) | `F(string_view s)` | 文字ごとの線形な遷移 | O(N·(d + z)) | `N S` |
+| [`IntegerWordProblem`](#integerwordproblem) | `Integer(string_view s)` | 同上（整数係数） | O(N·(d + z)) | `N S` |
+| [`ParametricWordProblem<F>`](#parametricwordproblem) | `F(string_view s, long long p)` | 同上。係数が P の多項式 | O(N·(d + z)·(p + 1)) | `N P S` |
+| [`IndexedWordProblem<F>`](#indexedwordproblem) | `F(string_view s, size_t k)` | 同上。係数を生成関数で表す | O(N·(K + 1)·(d + z)·(p + 1)) | `N K S` |
+| [`TropicalWordProblem`](#tropicalwordproblem) | `optional<Integer>(string_view s)` | 加算と min/max の遷移 | O(N·(d + z)) | `N S` |
+| [`NumericProblem<F>`](#numericproblem) | `F(const NumericWord& a)` | 係数が値の多項式の線形な遷移 | O(N·(d + z)·(p + 1)) | `N`、N 個の値 |
+| [`OrderedNumericProblem<F>`](#orderednumericproblem) | `F(const NumericWord& a)` | 値の大小関係による遷移 | O(N log N + N·d·log N + N·z) | `N`、N 個の値 |
+| [`PermutationProblem<F>`](#permutationproblem) | `F(const NumericWord& p)` | 同上（順列のみ） | 同上 | `N`、順列 |
+| [`IndexedNumericProblem<F>`](#indexednumericproblem) | `F(const NumericWord& a, size_t k)` | 4 種類の決まった形 | O(N·(K + 1)) | `N K`、N 個の値 |
+| [`TropicalNumericProblem`](#tropicalnumericproblem) | `optional<Integer>(const NumericWord& a)` | 値の区分的な一次式による min/max | O(N·(d + z)) | `N`、N 個の値 |
+| [`TreeProblem<F>`](#treeproblem) | `F(const RootedTree& t)` | 子の状態を結合する木 DP | O(N·(d + z))（重み付きは次数にも依存） | `N`、必要ならラベル、辺 |
+| [`SequenceProblem<F>`](#sequenceproblem) | `F(size_t n)` | 線形漸化式 | O(d² log N) または O(N·d·(p + 1)) | `N` |
+| [`MultiSequenceProblem<F>`](#multisequenceproblem) | `F(const vector<size_t>& point)` | 軸ごとの線形漸化式 | 場合による | 軸の順に整数 |
+
+- `d` は学習したモデルの次元、`z` は遷移行列や結合テンソルの非零係数の数、`p` は係数の多項式の最大次数です。比較学習では、値ごとに `d` 次元の状態を保持する場合があります。
+- 計算量は主な遷移処理の目安です。多倍長整数・有理数の演算自体にかかる時間は別に必要です。
+- `NumericWord` は `std::vector<long long>` の型別名です。
+- 「標準の入力形式」は、Custom を指定しないときの形式です。
+
+以下の設定例は `main` の中に書き、最後に `return naive2dp::run(problem);` を呼びます。`naive` は、各節で示す形の関数として `main` の外に定義します。`F` は次の型別名とします。
+
+```cpp
+using F = naive2dp::ModInt<998244353>;
 ```
 
-出力を問題文の期待出力と比較してください。ソースを変更したら `naive.sh` でビルドし直します。入力が1ケースの形式なら、別のサンプルを試すたびに `./naive` を起動します。
+### WordProblem
 
-## Custom 入出力
+文字列 `S` から答えを 1 つ求める、数え上げや判定の問題に使います。
 
-例えば、最初にテストケース数 `T` が与えられ、その後に `T` 組の `N S` が続く形式は、Custom で指定できます。1ケース分の計算は `naive(S)` のままにして、入力を読む処理と答えを出力する処理を用意します。
+次の 3 つを満たす DP を学習します。
 
-| 書く場所 | 用途 | 答えを求める関数 |
+1. **入力を 1 要素ずつ順に読んで計算する。** 文字列なら先頭から 1 文字ずつ読みます。
+2. **状態の数が入力の大きさによらず一定である。** 「直前の文字」や「ここまでの個数を 3 で割った余り」の状態数は一定です。一方、「ここまでの括弧の深さ」の状態数は入力が長いほど増えます。
+3. **遷移が線形である。** 各状態の次の値を、現在の状態の定数倍の和で求めます。係数は読んだ文字ごとに決まります。
+
+- **愚直解**：`F naive(std::string_view s)`
+- **学習できる DP**：1 文字読むごとに、状態ベクトルに文字ごとの行列を掛ける DP（重み付きオートマトン）
+- **生成コード**：`evaluate(S)`、O(N·(d + z))
+- **既定値**：`oracle_max_length = 12`
+
+```cpp
+naive2dp::WordProblem<F> problem;
+problem.alphabet = "AB";        // 入力に現れる全記号を重複なく並べる。'?' も現れるなら "AB?"
+problem.oracle = naive;
+problem.oracle_max_length = 12;
+problem.max_length = 200000;
+```
+
+入力形式は `io` で選びます。どの形式でも、愚直解の引数は文字列だけです。空白区切りと改行区切りのどちらも読み込めます。
+
+| `io` | 入力形式 |
+|---|---|
+| `WordIO::LengthWord`（既定） | `N S` |
+| `WordIO::Word` | `S` |
+| `WordIO::LengthModulusWord` | `N M S`（`IntegerWordProblem` で実行時に法を読むとき） |
+| `WordIO::Custom` | 自分で書く（[Custom](#独自の入出力-custom)） |
+
+**桁 DP**：整数 S 以下の数を数える問題は、S を数字列として受け取り、`alphabet = "0123456789"` とします。学習中は `007` のように先頭が `0` の文字列も問い合わせるので、数値として解釈して答えてください。
+
+**判定問題**：答えが 0 か 1 の問題では、`problem.boolean_output = true;` を指定できます。学習中に愚直解の戻り値が 0・1 であることを確認し、状態遷移表（DFA）の学習も試します。採用できた場合は DFA の形で出力し、それ以外は線形なモデルを使います。`Yes`・`No` で出力する問題では、Custom で `evaluate(S) == naive2dp::V(1)` を判定して出力します。
+
+### IntegerWordProblem
+
+文字列に対する答えを、mod を取らずに正確な整数で求める場合や、素数でない法で出力する場合に使います。
+
+- **愚直解**：`naive2dp::Integer naive(std::string_view s)`。`Integer` は多倍長整数です。
+- **学習できる DP**：`WordProblem` と同じで、係数が整数のもの
+- **生成コード**：`evaluate(S)`、O(N·(d + z))
+
+```cpp
+naive2dp::IntegerWordProblem problem;
+problem.alphabet = "AB";
+problem.oracle = naive;
+problem.oracle_max_length = 12;
+problem.max_length = 200000;
+// problem.output_modulus = 1000000000;   // 64 ビット以下の任意の法で出力する（素数でなくてよい）
+```
+
+実行時に法を入力から読む場合は、`runtime_modulus = true` と `io = naive2dp::WordIO::LengthModulusWord` を指定します。入力形式は `N M S` になります。`io` は `WordProblem` と同じように選べます。
+
+### ParametricWordProblem
+
+文字列 `S` に加えて、全体に共通する整数パラメータ `P` を受け取る問題に使います。例えば「`0`・`1` からなる文字列を P 進数として読んだ値」なら、`S = "101"`、`P = 3` の答えは `10` です。
+
+- **愚直解**：`F naive(std::string_view s, long long p)`。この例では、先頭から `value = value * F(p) + F(c - '0')` を繰り返します。空文字列の値は `0` です。
+- **学習できる DP**：`WordProblem` と同じ形で、遷移の係数が P の多項式であるもの。P の範囲（`maximum - minimum`）が 32 未満なら、P の値ごとに別のモデルを学習します。
+- **生成コード**：`evaluate(S, P)`、O(N·(d + z)·(p + 1))。範囲外の P では例外 `out_of_range` を投げます。
+
+```cpp
+naive2dp::ParametricWordProblem<F> problem;
+problem.alphabet = "01";
+problem.minimum = 2;            // P の範囲
+problem.maximum = 1000000000;
+problem.oracle = naive;
+problem.oracle_max_length = 8;
+problem.max_length = 200000;
+```
+
+愚直解は、短い文字列について、範囲内のどの P でも動く必要があります。標準の入力形式は `N P S` です。この例の答えの法は `F` の 998244353 で、P は入力を読む基数です。
+
+### IndexedWordProblem
+
+文字列 `S` について、「選んだ個数」「値の合計」などの値 `K` ごとに答えがある問題に使います。学習器は、K ごとの答えを係数に並べた多項式（生成関数）としてまとめて扱います。
+
+- **愚直解**：`F naive(std::string_view s, std::size_t k)`。指定された `k` に対する答えを 1 つ返します。
+- **学習できる DP**：`WordProblem` と同じ形で、遷移の係数が生成関数の変数に関する多項式であるもの。K は取り出す係数の添字です。
+- **生成コード**：`evaluate(S, K)`。O(N·(K + 1)·(d + z)·(p + 1)) 程度です。
+
+例として、文字 `A` の値を 1、`B` の値を 2 とします。文字列の位置をいくつか選び、値の合計がちょうど `K` になる選び方を数えます。`S = "ABA"`、`K = 2` の答えは、真ん中の `B` だけを選ぶか、両端の `A` を選ぶかの `2` です。次のソースは、そのまま `problem.cpp` として使えます。
+
+```cpp
+#include <bits/stdc++.h>
+#include <naive2dp/naive2dp.hpp>
+
+using namespace std;
+
+using F = naive2dp::ModInt<998244353>;
+
+F naive(string_view s, size_t k) {
+    F answer(0);
+    for (size_t mask = 0; mask < (size_t(1) << s.size()); ++mask) {
+        size_t sum = 0;
+        for (size_t i = 0; i < s.size(); ++i)
+            if ((mask >> i) & 1) sum += s[i] == 'A' ? 1 : 2;
+        if (sum == k) answer += F(1);
+    }
+    return answer;
+}
+
+int main() {
+    naive2dp::IndexedWordProblem<F> problem;
+    problem.alphabet = "AB";
+    problem.oracle = naive;
+    problem.oracle_max_length = 8;
+    problem.max_length = 2000;
+    problem.max_support = 4000;
+    problem.support_bound = [](string_view s) {
+        size_t sum = 0;
+        for (char c : s) sum += c == 'A' ? 1 : 2;
+        return sum;
+    };
+
+    return naive2dp::run(problem);
+}
+```
+
+標準の入力形式は `N K S` です。入力 `3 2` と `ABA` に対して、愚直解・生成コードともに `2` を出力します。
+
+| 設定 | 意味 | 上の例 |
+|---|---|---|
+| `support_bound(s)` | 文字列 `s` で答えが非零になりうる K の上界。これを超える K では答えが必ず 0 | 全文字の値の合計。`"ABA"` なら 4 |
+| `max_support` | 学習中に扱ってよい上界の最大値。各問い合わせで、`support_bound(s)` がこれ以下である必要がある | 4000 |
+
+`support_bound` は十分大きい上界でも構いません。上の例なら `2 * s.size()` も有効です。学習中は、各文字列について `k = 0` から `support_bound(s)` までを評価します。愚直解は、上界を超える K や空文字列にも答えを返してください。この例の空文字列では、`k == 0` のときだけ `1` を返します。`max_support` は、本番の K を制限する設定ではありません。
+
+`ParametricWordProblem` の P は、各文字の計算に共通して使う値です。一方、こちらの K は、生成関数のどの係数を答えにするかを指定します。部分和や選んだ個数を数える DP では、まずこの型を検討してください。
+
+### TropicalWordProblem
+
+文字列に対して、操作回数・費用・得点などの最小値または最大値を求める問題に使います。例えば「`0`・`1` からなる列の隣り合う 2 文字を同時に反転して、すべて `0` にする最小回数」です。`"101"` は 2 回で実現できますが、`"100"` は実現できません。
+
+- **愚直解**：`std::optional<naive2dp::Integer> naive(std::string_view s)`。この例なら BFS で最小回数を求め、到達不能なら `std::nullopt` を返します。空文字列の答えは `Integer(0)` です。
+- **学習できる DP**：1 文字読むごとに、各状態に定数を足したものの min または max を取る DP（min/max-plus オートマトン）。一般の問題について、学習の収束や最小の状態数は保証していません。
+- **生成コード**：`evaluate(S)` が `std::optional` を返します。O(N·(d + z))
+
+```cpp
+naive2dp::TropicalWordProblem problem;
+problem.alphabet = "01";
+problem.oracle = naive;
+problem.minimize = true;        // true なら最小化、false なら最大化
+problem.oracle_max_length = 10;
+problem.max_length = 200000;
+```
+
+標準の入力形式は `N S` で、`io` も指定できます。標準の出力は、到達可能ならその値、到達不能なら `IMPOSSIBLE` です。`-1` などを出力する問題では、Custom を使います。
+
+### NumericProblem
+
+`A = [A_1, ..., A_N]` のような数値の配列を受け取り、値の積や和で答えが決まる問題に使います。
+
+- **愚直解**：`F naive(const naive2dp::NumericWord& a)`
+- **学習できる DP**：要素 `x` を読むごとに、状態ベクトルに行列を掛ける DP。行列の各係数は `x` の多項式（既定で 8 次まで）です。すべての `i < j` に対する `A_i × A_j` の和や、部分列の積の総和などが対象です。
+- **学習できない例**：大小比較を使う DP（[`OrderedNumericProblem`](#orderednumericproblem) が候補）、広い値域で `A_i` の偶奇・剰余で分岐する DP や `2^{A_i}` を使う DP
+- **生成コード**：`evaluate(A)`、O(N·(d + z)·(p + 1))
+- **既定値**：`oracle_max_length = 8`
+
+例えば、すべての `i < j` に対する `A_i × A_j` の和は、`A = [1, 2, 3]` なら `1×2 + 1×3 + 2×3 = 11` です。愚直解は二重ループで計算し、空の配列には `0` を返します。
+
+```cpp
+naive2dp::NumericProblem<F> problem;
+problem.minimum = 0;            // 各要素の値域
+problem.maximum = 1000000000;
+problem.oracle = naive;
+problem.oracle_max_length = 8;
+problem.max_length = 200000;
+```
+
+標準の入力形式は、`N` に続く N 個の値です。学習中は、空の配列や、重複・未整列の値を含む配列も問い合わせます。愚直解が順列しか受け付けない場合は、[`PermutationProblem`](#permutationproblem) を使います。
+
+`NumericProblem<naive2dp::Integer>` で整数の答えも扱えます。この場合は `output_modulus` と `runtime_modulus` も使えます。`runtime_modulus = true` のときの入力形式は、`N M` に続く N 個の値です。
+
+### OrderedNumericProblem
+
+答えが値そのものではなく、値の大小関係（`<`・`=`・`>`）だけで決まる数値列の問題に使います。大小関係を保ったまま値を置き換えても、答えが変わらない問題が対象です。重複する値にも対応します。
+
+- **愚直解**：`F naive(const naive2dp::NumericWord& a)`
+- **学習できる DP**：次の 2 つの形のどちらかで小さく表せるもの。学習器は隣接比較、部分列の寄与の順に試します。比較条件や DP の遷移を書く必要はありません。
+
+  | 形 | 答えの決まり方 | 例 |
+  |---|---|---|
+  | 隣接比較 | 隣り合う要素の比較結果を並べた記号列だけで決まる。例えば `[3, 1, 2, 2]` の記号列は `>` `<` `=` | 減少箇所の数、山の個数 |
+  | 部分列の寄与 | すべての部分列の寄与の和で、各部分列の寄与は、その部分列の中で隣り合う要素の比較結果だけで決まる | 転倒数（`>` となる 2 要素の部分列が 1 ずつ寄与する）、狭義単調増加する部分列の個数、異なる部分列の個数 |
+
+- **学習できない例**：
+  - 部分列の中で隣り合わない要素の比較が必要な問題（132 パターンの個数、先頭が末尾以下である部分列の個数）
+  - 寄与の和ではなく最大値で決まる問題（最長増加部分列の長さ）
+  - 値そのものを使う積や和
+
+  どちらの形でも表せないことが分かると、`subsequence contributions need more than adjacent comparisons` などを表示して学習に失敗します。
+- **生成コード**：`evaluate(A)`。隣接比較の形なら O(N(d + z))、部分列の形なら座標圧縮と Fenwick 木を使い O(N log N + N·d·log N + N·z) 時間、O(N(d + 1)) メモリです。
+- **既定値**：`oracle_max_length = 8`。部分列の形では部分列を全列挙して問い合わせるので、8 程度から始めます。
+
+次は、転倒数を求める完全な例です。`A = [3, 1, 2, 2]` なら答えは `3` です。
+
+```cpp
+#include <bits/stdc++.h>
+#include <naive2dp/naive2dp.hpp>
+
+using namespace std;
+
+using F = naive2dp::ModInt<998244353>;
+
+F naive(const naive2dp::NumericWord& A) {
+    F answer(0);
+    for (size_t i = 0; i < A.size(); ++i)
+        for (size_t j = i + 1; j < A.size(); ++j)
+            if (A[i] > A[j]) answer += F(1);
+    return answer;
+}
+
+int main() {
+    naive2dp::OrderedNumericProblem<F> problem;
+    problem.minimum = -1000000000;
+    problem.maximum = 1000000000;
+    problem.oracle_max_length = 8;
+    problem.max_length = 200000;
+    problem.oracle = naive;
+
+    return naive2dp::run(problem);
+}
+```
+
+標準の入力形式は、`N` に続く N 個の値です。正確な整数の答えには `OrderedNumericProblem<naive2dp::Integer>`、有理数には `OrderedNumericProblem<naive2dp::Rational>` を使います。愚直解は空の配列にも答えを返してください。
+
+`minimum`・`maximum` は各要素の値域です。英小文字を 0〜25 に置き換える場合のように、狭い範囲も指定できます。学習・検証では、値域の両端の値や、等しい値を多く含む配列も問い合わせます。
+
+#### 一致と大小だけで答えが決まる問題
+
+文字列の問題でも、答えが文字の一致や大小だけで決まるなら、文字を数値に置き換えて `OrderedNumericProblem` を使えます。学習するモデルの次元は値の種類の数によらないため、値が 10^9 まである数列でも、上で説明した 2 つの形で表せれば学習できます。生成コードでは、現れた値ごとの集計が必要になる場合があります。
+
+英小文字の文字列なら `WordProblem` でも学習できます。ただし、`WordProblem` では文字ごとに別の状態が必要になることがあります。`OrderedNumericProblem` はどの値にも同じ形の状態を使うため、学習するモデルの次元や問い合わせ回数が少なく済むことがあります。下の例（異なる部分列の個数）を現在の実装と既定の設定で学習した一例では、`WordProblem` が 27 次元・問い合わせ約 2 万回、`OrderedNumericProblem` が 1 次元・約 2400 回でした。
+
+部分列の寄与を集計する形では、`OrderedNumericProblem` の次元は、値 1 つあたりの状態の数です。[学習結果を詳しく見る](#学習結果を詳しく見る)の `states` に表示される値も同じ意味です。生成コード全体の状態が 1 個になるわけではなく、現れた値ごとにこの状態を集計します。隣接比較だけで答えが決まる形では、列全体に対してこの次元の状態を保持します。
+
+次は、英小文字からなる文字列 `S` の、異なる空でない部分列の個数を求める完全な例です。`abc` なら 7、`aaa` なら 3 です。
+
+```cpp
+#include <bits/stdc++.h>
+#include <naive2dp/naive2dp.hpp>
+
+using namespace std;
+
+using F = naive2dp::ModInt<998244353>;
+
+// 異なる空でない部分列の個数を、全列挙で数える
+F naive(const naive2dp::NumericWord& A) {
+    set<naive2dp::NumericWord> words;
+    for (size_t mask = 1; mask < (size_t(1) << A.size()); ++mask) {
+        naive2dp::NumericWord word;
+        for (size_t i = 0; i < A.size(); ++i)
+            if ((mask >> i) & 1) word.push_back(A[i]);
+        words.insert(word);
+    }
+    return F(words.size());
+}
+
+int main() {
+    naive2dp::OrderedNumericProblem<F> problem;
+    problem.minimum = 0;        // 'a' を 0、'z' を 25 とする
+    problem.maximum = 25;
+    problem.oracle = naive;
+    problem.oracle_max_length = 8;
+    problem.max_length = 200000;
+
+    // 提出コードの main：文字列 S を読み、数値列に変換して evaluate を呼ぶ
+    problem.custom_main = R"cpp(
+int main() {
+    string S;
+    cin >> S;
+    vector<long long> A;
+    for (char c : S) A.push_back(c - 'a');
+    cout << naive2dp::evaluate(A) << '\n';
+}
+)cpp";
+
+    // 愚直解の main：同じ変換をして naive を呼ぶ
+    auto naive_main = [&]() -> int {
+        string S;
+        cin >> S;
+        naive2dp::NumericWord A;
+        for (char c : S) A.push_back(c - 'a');
+        cout << naive(A) << '\n';
+        return 0;
+    };
+
+    return naive2dp::run(problem, naive_main);
+}
+```
+
+この例では、値ごとに 1 次元の状態を持つモデルが学習されます。生成コードの計算量は O(N log N) です。
+
+### PermutationProblem
+
+入力が `1..N` の順列である問題に使います。[`OrderedNumericProblem`](#orderednumericproblem) と同じ学習器を、順列だけの入力で動かします。
+
+- **愚直解**：`F naive(const naive2dp::NumericWord& p)`
+- **学習できる DP**：`OrderedNumericProblem` と同じ[2 つの形](#orderednumericproblem)。転倒数などは学習できます。
+- **学習できない例**：入力が順列でも、2 つの形で表せない問題は対象外です。例えば、値と位置を比べる固定点（`p_i = i`）の個数や、132 パターンの個数です。
+- **生成コード**：`evaluate(P)`
+
+`PermutationProblem` は、学習・検証で重複する値や `1..N` の範囲外の値を愚直解に渡しません。例えば部分列 `[4, 1]` を調べる場合は、大小関係を保った順列 `[2, 1]` に直して問い合わせます。そのため、愚直解は入力が順列であることを前提に書けます。順列以外の数列も受け付ける愚直解なら、`OrderedNumericProblem` を使っても構いません。値域は順列の定義から決まるため、`minimum`・`maximum` は指定しません。
+
+```cpp
+naive2dp::PermutationProblem<F> problem;
+problem.oracle = naive;
+problem.oracle_max_length = 8;
+problem.max_length = 200000;
+```
+
+標準の入力形式は、`N` に続く順列の N 個の値です。学習中は空の順列も問い合わせるので、その答えも定義してください。
+
+`max_length` までのすべての順列を検証できた場合は、`Certified` になります。既定の `exhaustive_cases`（2048）では、`max_length` が 6 以下で、かつ `oracle_max_length` 以下の場合です。
+
+### IndexedNumericProblem
+
+数値の配列 `A` と添字 `K` を受け取る問題に使います。例えば「位置をいくつか選び、要素の和がちょうど K になる選び方の数」です。`A = [1, 2, 1]`、`K = 2` の答えは `2` です。
+
+- **愚直解**：`F naive(const naive2dp::NumericWord& a, std::size_t k)`。空の配列では、`k == 0` のときだけ `1` を返します。
+- **学習できる DP**：次の 4 種類の形だけです。`(A, K)` を受け取る一般の DP を学習する機能ではありません。
+
+  | 各要素 `A_i` に対する選択 | 求める値 |
+  |---|---|
+  | 必ず `A_i` を足す | 全要素の和が K なら 1、それ以外は 0 |
+  | `0` または `A_i` を足す | 部分集合の和が K になる選び方の数 |
+  | `0..A_i` の整数を 1 つ足す | 合計が K になる選び方の数（有界ナップサック型） |
+  | 選ばない、または重み `A_i` を掛けて選ぶ | ちょうど K 個選ぶ各部分集合の、重みの積の総和 |
+
+- **生成コード**：`evaluate(A, K)`、O(N·(K + 1))。最後の形で法が 998244353 の場合は、畳み込みによる分割統治も使います。
+
+```cpp
+naive2dp::IndexedNumericProblem<F> problem;
+problem.minimum = 0;            // 各要素の値域（非負整数）
+problem.maximum = 1000000000;
+problem.oracle = naive;
+problem.oracle_max_length = 6;
+problem.oracle_max_value = 6;
+problem.oracle_max_index = 24;
+```
+
+学習中は、長さが `oracle_max_length` 以下、各要素が `minimum` 以上 `min(maximum, oracle_max_value)` 以下、添字が `0..oracle_max_index` の入力を評価します。標準の入力形式は、`N K` に続く N 個の値です。`IndexedWordProblem` の `support_bound` は不要です。
+
+### TropicalNumericProblem
+
+数値の配列に対して、費用や得点の最小値・最大値を求める問題に使います。例えば「隣り合う位置を同時に選ばずに、選んだ要素の和を最大にする」問題です。何も選ばなくてもよいとすると、`A = [3, 5, 4]` の答えは `3 + 4 = 7`、空の配列の答えは `0` です。
+
+- **愚直解**：`std::optional<naive2dp::Integer> naive(const naive2dp::NumericWord& a)`
+- **学習できる DP**：各要素の値に対する区分的な一次式を使い、min/max-plus で遷移する DP。数値を受け取る一般の最適化問題を扱えるわけではありません。
+- **生成コード**：`evaluate(A)` が `std::optional` を返します。
+
+```cpp
+naive2dp::TropicalNumericProblem problem;
+problem.minimum = -1000000000;
+problem.maximum = 1000000000;
+problem.oracle = naive;
+problem.minimize = false;
+problem.oracle_max_length = 6;
+```
+
+この型には `max_length` のメンバはありません。標準の入力形式は、`N` に続く N 個の値です。到達不能の表し方と `minimize` の意味は、`TropicalWordProblem` と同じです。
+
+### TreeProblem
+
+根付き木を受け取る問題に使います。例えば「隣り合う 2 頂点を同時に選ばない頂点集合（独立集合）の数」です。頂点 3 個で、根から 2 枚の葉へ辺がある木なら、答えは `5` です。
+
+- **愚直解**：`F naive(const naive2dp::RootedTree& t)`。`t.labels[i]` は頂点 i のラベルや重み、`t.parent[i]` は頂点 i の親（0 始まり、根だけ `-1`）です。
+- **学習できる DP**：各頂点の状態ベクトルを葉から求め、親の状態に子の状態を 1 つずつ結合していく DP（木オートマトン）
+- **学習できない例**：木の最小化・最大化、全方位木 DP
+- **生成コード**：Custom からは `evaluate(labels, parent)`、O(N·(d + z))（重み付きは次数にも依存）
+- **既定値**：`oracle_max_nodes = 10`
+
+```cpp
+naive2dp::TreeProblem<F> problem;
+problem.labels = {0};           // 学習で使うラベルの集合。木の形だけを使うなら {0}
+problem.oracle = naive;
+problem.oracle_max_nodes = 8;
+problem.max_nodes = 200000;
+```
+
+| 頂点の情報 | 設定 |
+|---|---|
+| なし（木の形だけ） | `labels = {0}`（既定） |
+| 有限個の色 | `labels = {0, 1}; read_labels = true;` |
+| 数値の重み | `weight_range = std::pair{0LL, 1000000000LL}; read_labels = true;`。重みの多項式で葉の状態を学習する |
+
+標準の入力形式は、`N` と `N - 1` 本の無向辺です。辺の頂点番号は 1 始まりで、頂点 1 を根とします。`read_labels = true` なら、`N` と辺の間に N 個のラベルを読みます。学習では 1 頂点の木や、鎖・星などさまざまな小さい木を問い合わせるので、それらにも答えを返してください。
+
+### SequenceProblem
+
+入力が非負整数 `N` だけで、答えを数列の第 N 項 `f(N)` とみなせる問題に使います。例えば「長さ N の `0`・`1` 列で、`1` が隣り合わないものの個数」です。`N = 3` なら `000`・`001`・`010`・`100`・`101` の 5 通りです。
+
+- **愚直解**：`F naive(std::size_t n)`。この例なら、短い列を全列挙して条件を調べます。`n = 0` では空の列 1 通りなので `1` を返します。
+- **学習できる DP**：有限階の線形漸化式（既定では階数 16 以下）。係数が定数のもの（フィボナッチ数など）と、係数が n の多項式のもの（カタラン数など）を学習します。
+- **学習できない例**：分割数のように、定数係数・多項式係数の有限階の線形漸化式で表せない数列
+- **生成コード**：`evaluate(N)`。係数が定数なら O(d² log N) で、N が 10^18 程度でも高速です。係数が n の多項式の場合は項を順に計算し、係数の次数を p とすると O(N·d·(p + 1)) かかります。この場合の `max_index` の上限は既定で 10^7 です。`max_index` を超える N では、例外 `out_of_range` を投げます。
+- **既定値**：`oracle_max_index = 64`、`max_index = 1000000`
+
+```cpp
+naive2dp::SequenceProblem<F> problem;
+problem.oracle = naive;
+problem.oracle_max_index = 16;
+problem.max_index = 1000000000;
+```
+
+入力として配列が与えられる問題には、[`NumericProblem`](#numericproblem) を使います。「長さ N の順列のうち条件を満たすものの個数」のように、愚直解の中で全列挙する問題も、答えの数列が漸化式で表せれば対象です。
+
+### MultiSequenceProblem
+
+入力が非負整数の組で、答えを `f(N, M)` などの多変数の数列とみなせる問題に使います。例えば、下・右へ 1 マスずつ進んで `(0, 0)` から `(N, M)` へ行く経路の数です。`N = 2`、`M = 3` なら答えは `10` です。
+
+- **愚直解**：`F naive(const std::vector<std::size_t>& point)`。先に軸の順番を決めます。例では `point[0]` を N、`point[1]` を M とします。
+- **学習できる DP**：各軸に沿った線形漸化式で、宣言した軸の順に答えを延長できるもの
+- **生成コード**：`evaluate(std::vector<std::size_t>{N, M})`。評価する点の数が、各軸の大きさの積になる場合があります。複数の整数を受け取るすべての問題を高速化できるわけではありません。
+
+```cpp
+naive2dp::MultiSequenceProblem<F> problem;
+problem.oracle = naive;
+problem.oracle_max_indices = {8, 8};   // 学習中に評価する各軸の上限
+problem.max_indices = {1000, 1000};    // 本番の各軸の上限
+```
+
+例では、学習中に `0 <= N, M <= 8` の答えを評価します。学習で評価する格子点の数（各軸の「学習上限 + 1」の積）は、既定で 4096 までです。上限は `max(Options::exhaustive_cases, 4096)` で、各軸の学習上限は本番の上限でも切り詰められます。各軸の本番の上限は `Options::max_recurrence_steps`（既定 10^7）までです。標準の入力形式は、宣言した軸の順に `N M` です。
+
+---
+
+## 独自の入出力 Custom
+
+複数テストケース、追加の入力項目、`-1` などの独自の出力がある場合は、入出力の処理を自分で書きます。1 ケース分の計算は、愚直解のままにします。
+
+| 書く場所 | 使われる場面 | 答えを求める関数 |
 |---|---|---|
 | `problem.custom_main` | 生成される `solver.cpp` の `main` | 学習済みの `naive2dp::evaluate(...)` |
-| `run(problem, naive_main)` の第2引数 | `naive.sh`・`./naive` で動く入出力処理 | 自分で書いた `naive(...)` |
+| `run(problem, naive_main)` の第 2 引数 | `naive.sh`・`./naive` で動く入出力処理 | 自分で書いた `naive(...)` |
 
-文字列の問題では、あわせて `problem.io = naive2dp::WordIO::Custom;` を設定します。`NumericProblem` など `io` メンバを持たない登録型では、`custom_main` に文字列を設定すると提出用の独自形式になります。
+文字列の型（`WordProblem`・`IntegerWordProblem`・`TropicalWordProblem`）では、あわせて `problem.io = naive2dp::WordIO::Custom;` を設定します。それ以外の型では、`custom_main` に文字列を設定すると独自の形式になります。
 
-### 複数テストケースの完全な例
+### 例：複数テストケース
 
-次の内容を `custom.cpp` に保存してください。この例も、各文字列の部分列 `AB` の個数を数えます。
+最初にテストケース数 `T` が与えられ、その後に T 組の `N S` が続く形式の例です。次の内容を `custom.cpp` に保存します。
 
 ```cpp
 #include <bits/stdc++.h>
@@ -233,403 +885,162 @@ int main() {
 }
 ```
 
-`R"cpp(` から `)cpp"` までは C++ の raw 文字列リテラルです。その中のコードは `custom.cpp` 自体の `main` として実行されず、コード生成時に `solver.cpp` へ書き込まれます。引用符や改行をそのまま書けるため、通常の `main` と同じ形で入出力処理を記述できます。
-
-一方、`naive_main` は実際の C++ の関数（この例ではラムダ）です。`naive.sh` でビルドした実行ファイルでは、この関数が呼ばれます。`learn.sh` では、登録した `oracle` で学習して提出コードを生成します。
-
-### 両方の実行結果を確認する
-
-まず愚直解を起動します。
+`R"cpp(` から `)cpp"` までは C++ の raw 文字列リテラルです。この中のコードは `custom.cpp` では実行されず、コード生成時に `solver.cpp` へそのまま書き込まれます。一方、`naive_main` は実際の関数で、`naive.sh` でビルドした実行ファイルから呼ばれます。
 
 ```sh
-./naive.sh custom.cpp
-```
-
-次の入力を貼り付けます。
-
-```text
-2
-4 AABB
-4 ABAB
-```
-
-期待出力は次のとおりです。
-
-```text
-4
-3
-```
-
-提出コードも同じ入力で確認できます。
-
-```sh
+./naive.sh custom.cpp        # 入力 "2 / 4 AABB / 4 ABAB" に対して 4 と 3 を出力する
 ./learn.sh custom.cpp
 g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o build/solver
-./build/solver
 ```
 
-### 自分の問題へ書き換えるとき
+`custom_main` と `naive_main` は、同じ形式の入力を読み、同じ形式で出力するようにしてください。入力形式を Custom にしても、学習する関数の引数は増えません。答えが独立したパラメータにも依存する場合は、それを愚直解の引数に含め、対応する型を選びます。
 
-`custom_main` と `naive_main` が、同じ形式の入力を読み、同じ形式の答えを出力するようにしてください。片方の入力形式を変えたら、もう片方も変更します。
+### 生成コードから呼べる関数
 
-学習中は `oracle` が1ケースずつ呼ばれます。この例の `T` や `N` は入出力処理で使う情報で、学習する関数の引数は `S` だけです。答えが独立したパラメータ `K` にも依存する問題なら、それも愚直解の引数に含め、対応する登録型を使います。入力形式を Custom にするだけでは、学習する関数の引数は増えません。
-
-提出用の `custom_main` からは `naive2dp::evaluate` を呼びます。文字列なら `evaluate(S)`、数値列なら `evaluate(A)`、全体パラメータ付き文字列なら `evaluate(S, P)`、添字付きなら `evaluate(S, K)` や `evaluate(A, K)` です。木では `evaluate(labels, parent)`、数列では `evaluate(N)`、多変数の数列では `evaluate(point)` を使います。
-
-生成先には、学習用の `naive` や型別名 `F`、学習用ソースに書いた補助関数は定義されません。生成側の数値型は `naive2dp::V` です。最小化・最大化の `evaluate` は `std::optional<naive2dp::V>` を返すため、値の有無を調べて到達不能時の出力を指定します。提出用の入出力に標準ライブラリ以外のヘッダや補助関数が必要な場合は、それらも `custom_main` の文字列に含めてください。
-
-## 対応する入力と登録型
-
-`Problem` は、入力の種類や値域、愚直解をまとめて登録するための設定オブジェクトです。まず「1ケース分の答えを求める関数には、何を渡す必要があるか」で型を選びます。例えば、文字列 `S` を渡すなら `WordProblem`、数値の配列 `A` を渡すなら `NumericProblem`、整数 `N` だけを渡すなら `SequenceProblem` が出発点です。
-
-文字列に追加の整数があるときは、その整数の意味も確認します。
-
-- 各文字の計算に共通して使う基数や重み `P`：`ParametricWordProblem`
-- 「選んだ値の合計がちょうど `K`」など、答えを分類する添字：`IndexedWordProblem`
-- 入力の文字数 `N`：文字列から分かるので、通常は `WordProblem` のまま
-
-次の表の型名から、各型の説明と設定例へ移動できます。型はすべて `naive2dp::` 名前空間にあります。「標準の入力形式」は、Custom を指定しないときの形式です。
-
-| 対象 | 登録型 | 愚直解の引数 | 標準の入力形式 |
-|---|---|---|---|
-| 文字列 | [`WordProblem<F>`](#wordproblem) | `std::string_view s` | `N S` |
-| 整数出力の文字列 | [`IntegerWordProblem`](#integerwordproblem) | `std::string_view s` | `N S` |
-| 数値列 | [`NumericProblem<F>`](#numericproblem) | `const NumericWord& a` | `N`、N 個の値 |
-| 文字列と全体パラメータ | [`ParametricWordProblem<F>`](#parametricwordproblem) | `std::string_view s, long long p` | `N p S` |
-| 文字列と個数・和の添字 | [`IndexedWordProblem<F>`](#indexedwordproblem) | `std::string_view s, std::size_t k` | `N K S` |
-| 数値列と個数・和の添字 | [`IndexedNumericProblem<F>`](#indexednumericproblem) | `const NumericWord& a, std::size_t k` | `N K`、N 個の値 |
-| 根付き木 | [`TreeProblem<F>`](#treeproblem) | `const RootedTree& t` | `N`、必要ならラベル、辺 N-1 本 |
-| 数列 | [`SequenceProblem<F>`](#sequenceproblem) | `std::size_t n` | `n` |
-| 複数の整数パラメータ | [`MultiSequenceProblem<F>`](#multisequenceproblem) | `const std::vector<std::size_t>& point` | 宣言した軸順の添字 |
-| 文字列の最小化・最大化 | [`TropicalWordProblem`](#tropicalwordproblem) | `std::string_view s` | `N S` |
-| 数値列の最小化・最大化 | [`TropicalNumericProblem`](#tropicalnumericproblem) | `const NumericWord& a` | `N`、N 個の値 |
-
-以下の設定例は `problem.cpp` の `main` 内に書き、最後に `return naive2dp::run(problem);` を呼びます。`naive` は各節で説明する引数と戻り値を持つ関数として、`main` の外に定義してください。`IndexedWordProblem` の節には、愚直解を含む完全なソース例もあります。
-
-`F` を使う例では、`main` の外に次の型別名も用意します。例の答えは 998244353 を法とする剰余です。
-
-```cpp
-using F = naive2dp::ModInt<998244353>;
-```
-
-### WordProblem
-
-文字列 `S` を受け取って答えを1つ返す問題に使います。例えば「`A`, `B` からなる文字列から、部分列 `AB` を選ぶ方法の数」です。`S = "AABB"` なら答えは `4` です。同じ文字が別の位置にあれば、別の選び方として数えます。
-
-愚直解の形は `F naive(std::string_view s)` です。空文字列も含めて、`alphabet` の記号からなる短い文字列の答えを返します。
-
-```cpp
-naive2dp::WordProblem<F> problem;
-problem.alphabet = "AB";
-problem.oracle = naive;
-problem.oracle_max_length = 12;
-problem.max_length = 200000;
-```
-
-`alphabet` は、入力に現れる全記号を重複なく並べた文字列です。標準入力は `N S`、生成コードの計算関数は `evaluate(S)` です。`S` だけを読む形式なら `io = naive2dp::WordIO::Word` を指定します。愚直解と設定を含む完全な例は、[新しい問題を記述する](#新しい問題を記述する)を参照してください。
-
-### IntegerWordProblem
-
-文字列に対する答えを、法で割らずに整数のまま求める場合に使います。例えば、同じ部分列 `AB` の個数でも、正確な整数が必要ならこちらを選びます。
-
-愚直解の形は `naive2dp::Integer naive(std::string_view s)` です。`Integer` は多倍長整数なので、答えが64ビット整数に収まらない場合にも使えます。
-
-```cpp
-naive2dp::IntegerWordProblem problem;
-problem.alphabet = "AB";
-problem.oracle = naive;
-problem.oracle_max_length = 12;
-problem.max_length = 200000;
-```
-
-標準入力は `N S`、生成コードでは `evaluate(S)` が整数を返します。`WordProblem` と同じように `io` を選べます。整数の愚直解から学習して、出力時だけ法を適用する設定については、[答えの数値型](#答えの数値型)を参照してください。
-
-### NumericProblem
-
-`A = [A_1, ..., A_N]` のような数値の配列を受け取る問題に使います。`NumericWord` は `std::vector<long long>` の型別名です。
-
-例えば「すべての `i < j` について `A_i * A_j` を足す」問題なら、愚直解で二重ループを回します。`A = [1, 2, 3]` の答えは `1*2 + 1*3 + 2*3 = 11` です。愚直解の形は `F naive(const naive2dp::NumericWord& a)` で、空の配列の答えは `0` です。
-
-```cpp
-naive2dp::NumericProblem<F> problem;
-problem.minimum = 0;
-problem.maximum = 1000000000;
-problem.oracle = naive;
-problem.oracle_max_length = 8;
-problem.max_length = 200000;
-```
-
-`minimum`・`maximum` は各要素 `A_i` の値域です。標準入力は `N` に続く `N` 個の値、生成コードの計算関数は `evaluate(A)` です。整数出力なら `NumericProblem<naive2dp::Integer>` も使えます。
-
-学習では、空の配列や、重複・未整列の値を含む配列も問い合わせます。順列やソート済みの配列だけを想定した愚直解には、それらの入力に対しても一貫した答えを返す定義が必要です。現在の方式は値に関する多項式で遷移を表すため、任意の大小比較やソートを含む問題まで扱えるわけではありません。
-
-### ParametricWordProblem
-
-文字列 `S` に加えて、全体に共通する整数パラメータ `P` を受け取る問題に使います。例えば「`0`, `1` からなる文字列を `P` 進数として読んだ値」なら、`S = "101"`, `P = 3` の答えは `10` です。
-
-愚直解の形は `F naive(std::string_view s, long long p)` です。この例では、先頭から `value = value * F(p) + F(c - '0')` を繰り返して答えを返します。空文字列の値は `0` と定義します。
-
-```cpp
-naive2dp::ParametricWordProblem<F> problem;
-problem.alphabet = "01";
-problem.minimum = 2;
-problem.maximum = 1000000000;
-problem.oracle = naive;
-problem.oracle_max_length = 8;
-problem.max_length = 200000;
-```
-
-`minimum`・`maximum` は `P` の範囲です。愚直解は、短い文字列について、その範囲のパラメータでも動く必要があります。標準入力は `N P S`、生成コードの計算関数は `evaluate(S, P)` です。この例の出力の法は `F` の 998244353 で、`P` は入力を読む基数を表します。
-
-小さな有限範囲のパラメータは全値のモデルを作り、それ以外はパラメータに関する多項式で係数を学習します。`(S, P)` を引数に取るすべての関数が対象になるわけではありません。
-
-### IndexedWordProblem
-
-文字列 `S` を処理するときに、「選んだ個数」「合計値」「距離」などの値 `K` ごとに答えがある問題に使います。`Indexed` の添字とは、この `K` のことです。愚直解は `F naive(std::string_view s, std::size_t k)` として、指定された `k` に対する答えを1つ返します。
-
-例えば、文字 `A` の値を1、`B` の値を2として、文字列の位置をいくつか選び、値の合計がちょうど `K` になる選び方を数える問題を考えます。
-
-`S = "ABA"`, `K = 2` の答えは `2` です。
-
-- 真ん中の `B` だけを選ぶ：合計2
-- 両端の `A` を選ぶ：合計1 + 1 = 2
-
-同じ `S` でも、`K = 0` なら何も選ばない1通り、`K = 1` なら左右どちらかの `A` を選ぶ2通りです。学習器は、このような `K` ごとの答えをまとめて、生成関数（`K` ごとの値を係数に並べた多項式）として扱います。利用者が DP の配列や遷移式を書く必要はありません。
-
-次は、そのまま `problem.cpp` として使える完全な例です。
-
-```cpp
-#include <bits/stdc++.h>
-#include <naive2dp/naive2dp.hpp>
-
-using namespace std;
-
-using F = naive2dp::ModInt<998244353>;
-
-F naive(string_view s, size_t k) {
-    F answer(0);
-    for (size_t mask = 0; mask < (size_t(1) << s.size()); ++mask) {
-        size_t sum = 0;
-        for (size_t i = 0; i < s.size(); ++i)
-            if ((mask >> i) & 1) sum += s[i] == 'A' ? 1 : 2;
-        if (sum == k) answer += F(1);
-    }
-    return answer;
-}
-
-int main() {
-    naive2dp::IndexedWordProblem<F> problem;
-    problem.alphabet = "AB";
-    problem.oracle = naive;
-    problem.oracle_max_length = 8;
-    problem.max_length = 2000;
-    problem.max_support = 4000;
-    problem.support_bound = [](string_view s) {
-        size_t sum = 0;
-        for (char c : s) sum += c == 'A' ? 1 : 2;
-        return sum;
-    };
-
-    return naive2dp::run(problem);
-}
-```
-
-標準入力は `N K S` です。次の入力に対し、愚直解・生成コードともに `2` を出力します。生成コードの計算関数は `evaluate(S, K)` です。
-
-```text
-3 2
-ABA
-```
-
-この型では、文字列ごとに「どこまでの `K` に答えがありうるか」も指定します。
-
-| 設定 | 意味 | 上の例 |
+| 型 | 呼び出し方 | 戻り値 |
 |---|---|---|
-| `support_bound(s)` | この文字列で答えが非零になりうる `K` の上界。これを超えたら必ず答えは0 | 全文字の値の合計。`"ABA"` なら4 |
-| `max_support` | 学習時に扱ってよい上界の最大値。各問い合わせで `support_bound(s)` がこれ以下であることが必要 | 4000 |
-| `oracle_max_length` | 愚直解に渡してよい文字列の最大長 | 8 |
-| `max_length` | 解きたい問題の文字列の最大長 | 2000 |
+| `WordProblem`・`IntegerWordProblem` | `evaluate(S)` | `V` |
+| `TropicalWordProblem` | `evaluate(S)` | `std::optional<V>` |
+| `ParametricWordProblem` | `evaluate(S, P)` | `V` |
+| `IndexedWordProblem` | `evaluate(S, K)` | `V` |
+| `NumericProblem`・`OrderedNumericProblem` | `evaluate(A)` | `V` |
+| `PermutationProblem` | `evaluate(P)` | `V` |
+| `IndexedNumericProblem` | `evaluate(A, K)` | `V` |
+| `TropicalNumericProblem` | `evaluate(A)` | `std::optional<V>` |
+| `TreeProblem` | `evaluate(labels, parent)`（`parent` は 0 始まり、根は `-1`） | `V` |
+| `SequenceProblem` | `evaluate(N)` | `V` |
+| `MultiSequenceProblem` | `evaluate(std::vector<std::size_t>{N, M})` | `V` |
 
-`support_bound` は、十分大きい上界でも構いません。上の例なら `2 * s.size()` も有効です。`K` が上界を超えたときの答えや、空文字列の答えも定義してください。この例の空文字列では、`k == 0` のときだけ `1` を返します。
+- `S` は `std::string_view`、`A` は `std::vector<long long>` です。
+- `V` は生成コードの数値型 `naive2dp::V` で、`cout << evaluate(S)` のように出力できます。
+- 最小化・最大化の結果は `std::optional` なので、値の有無を調べて到達不能時の出力を書きます（例：`answer ? answer->str() : "-1"`）。
+- 生成先には、愚直解 `naive`、型別名 `F`、学習用ソースに書いた補助関数は定義されません。標準ライブラリ以外のヘッダや補助関数が必要なら、それも `custom_main` の文字列に含めてください。
 
-学習中は、各文字列について `k = 0` から `support_bound(s)` までを評価します。`max_support` は実行時の `K` を固定する設定ではありません。生成コードの計算量は文字列の長さに加え、`K` や学習した状態数にも依存します。
+### 文字列型の追加機能 repeat と RangeProduct
 
-`ParametricWordProblem` の `P` は各文字の計算に共通するパラメータとして使います。こちらの `K` は、生成関数のどの係数を答えにするかを指定します。部分和や選択数を追う DP では、まずこの型を検討してください。
+`WordProblem` と `IntegerWordProblem` で `io = WordIO::Custom` を指定すると、生成コードで次の機能も使えます。
 
-### IndexedNumericProblem
-
-数値の配列 `A` と添字 `K` を受け取る問題に使います。例えば「`A` の位置をいくつか選び、要素の和がちょうど `K` になる選び方を数える」問題です。`A = [1, 2, 1]`, `K = 2` の答えは `2` です。
-
-愚直解の形は `F naive(const naive2dp::NumericWord& a, std::size_t k)` です。この例なら部分集合を全列挙し、和が `k` になった回数を返します。空の配列では、`k == 0` のときだけ `1` です。
-
-```cpp
-naive2dp::IndexedNumericProblem<F> problem;
-problem.minimum = 0;
-problem.maximum = 1000000000;
-problem.oracle = naive;
-problem.oracle_max_length = 6;
-problem.oracle_max_value = 6;
-problem.oracle_max_index = 24;
-```
-
-`minimum`・`maximum` は実入力の各要素の値域で、非負整数が対象です。学習中は長さが `oracle_max_length` 以下、各要素が `minimum` 以上かつ `min(maximum, oracle_max_value)` 以下、添字が `0..oracle_max_index` の入力を評価します。標準入力は `N K` に続く `N` 個の値、生成コードの計算関数は `evaluate(A, K)` です。
-
-現在は、次の4種類の演算の候補から、愚直解に合うものを選びます。
-
-| 各要素 `A_i` に対する選択 | 求める値 |
-|---|---|
-| 必ず `A_i` を足す | 全要素の和が `K` なら1、それ以外は0 |
-| `0` または `A_i` を足す | 部分集合の和が `K` になる選び方の数 |
-| `0..A_i` の整数を1つ足す | 合計が `K` になる選び方の数。有界ナップサック型 |
-| 要素を選ばない、または重み `A_i` を掛けて選ぶ | ちょうど `K` 個選ぶ各部分集合の、重みの積の総和 |
-
-`(A, K)` を受け取る一般の DP を学習する機能ではありません。`IndexedWordProblem` にある `support_bound` の登録は、この型では不要です。
-
-### TreeProblem
-
-根付き木を受け取る問題に使います。例えば「隣接する2頂点を同時に選ばないような頂点集合（独立集合）の数」です。愚直解では頂点の部分集合を全列挙し、各辺の両端が同時に選ばれていないか調べます。頂点3個で、根から2枚の葉へ辺がある木なら答えは `5` です。
-
-愚直解の形は `F naive(const naive2dp::RootedTree& t)` です。`RootedTree` には次の2つの配列が入ります。
-
-- `t.labels[i]`：頂点 `i` のラベルや重み
-- `t.parent[i]`：頂点 `i` の親。根だけ `-1`、ほかは0始まりの頂点番号
+| 機能 | 内容 | 計算量（d は状態数） |
+|---|---|---|
+| `repeat(S, n)` | `S` を n 回（n は 64 ビット整数）繰り返した文字列の答え | O((\|S\| + log n)·d³) |
+| `RangeProduct<Model>` | 文字列の一点更新と、部分文字列の答えを求めるクエリ | 構築 O(N·d³)、1 回の操作 O(d³ log N) |
 
 ```cpp
-naive2dp::TreeProblem<F> problem;
-problem.labels = {0};
-problem.oracle = naive;
-problem.oracle_max_nodes = 8;
-problem.max_nodes = 200000;
+problem.io = naive2dp::WordIO::Custom;
+problem.custom_main = R"cpp(
+int main() {
+    string S;
+    cin >> S;
+    cout << naive2dp::evaluate(S) << '\n';      // S 全体の答え
+    cout << naive2dp::repeat(S, 3) << '\n';     // S を 3 回繰り返した文字列の答え
+    naive2dp::RangeProduct<naive2dp::Model> range(naive2dp::make_model(), S);
+    cout << range.evaluate(1, 4) << '\n';       // 部分文字列 S[1, 4) の答え
+    range.set(0, 'A');                          // S[0] を 'A' に変更する
+    cout << range.evaluate(0, S.size()) << '\n';
+}
+)cpp";
 ```
 
-`problem.labels` は、学習で使ってよいラベルの集合です。上の例は木の形だけを使い、全頂点のラベルを `0` とします。色付きの木なら、例えば `problem.labels = {0, 1}; problem.read_labels = true;` と指定します。数値の重みには `weight_range = std::pair{0LL, 1000000000LL}` を指定でき、重みに関する多項式で葉の状態を学習します。
+部分列 `AB` を数える愚直解で、入力 `BABB` に対して `2`、`15`、`2`、`4` を出力します。区間は半開区間 `[l, r)` です。
 
-標準入力は `N` と `N - 1` 本の無向辺です。辺の頂点番号は1始まりで、頂点1を根とします。`read_labels = true` なら、`N` と辺の間に `N` 個のラベルを読みます。Custom から生成済みモデルを呼ぶ形は `evaluate(labels, parent)` で、こちらの `parent` は0始まり、根の親は `-1` です。
+### 複数の列を 1 本の文字列にまとめる
 
-学習では、1頂点の木や、鎖・星など様々な小さい木を評価します。愚直解は、それらの形にも答えを返してください。現在は部分木の状態を結合するモデルが対象で、木上の最小化・最大化や全方位 DP を自動生成する型は用意していません。
-
-### SequenceProblem
-
-入力が非負整数 `N` だけで、答えを数列の第 `N` 項 `f(N)` として扱う問題に使います。例えば「長さ `N` の `0`, `1` 列で、`1` が隣り合わないものの個数」です。`N = 3` なら `000`, `001`, `010`, `100`, `101` の5通りです。
-
-愚直解の形は `F naive(std::size_t n)` です。この例なら短い `0`, `1` 列を全列挙して条件を調べます。`n = 0` では空の列1通りなので `1` を返します。
+長さの同じ文字列 `S`・`T` が与えられる問題は、各位置の文字の組を 1 文字にまとめると、1 本の文字列の問題として扱えます。
 
 ```cpp
-naive2dp::SequenceProblem<F> problem;
-problem.oracle = naive;
-problem.oracle_max_index = 16;
-problem.max_index = 1000000000;
+// S, T（各文字は 'A' か 'B'）を組にして、"0123" からなる文字列 W にする
+string W(N, '0');
+for (int i = 0; i < N; ++i) W[i] += 2 * (S[i] == 'B') + (T[i] == 'B');
 ```
 
-`oracle_max_index` は愚直解で求めてよい最大の添字、`max_index` は解きたい最大の添字です。学習では `0` から始まる小さい添字に対する答えを調べ、線形漸化式を推定します。標準入力は `N`、生成コードの計算関数は `evaluate(N)` です。
+`alphabet = "0123"` とし、愚直解は `W` を受け取って、内部で S・T に戻して計算します。同じ変換を、`custom_main` と `naive_main` の両方に書きます。
 
-入力として配列の各要素が与えられる場合は `NumericProblem` を使います。この型では、入力が添字 `N` で、数列の各項は愚直解の出力です。順列を全列挙して「長さ `N` の順列のうち条件を満たす個数」を返す愚直解も、漸化式で表現できれば対象になります。
-
-定数係数の漸化式は遠くの項を高速に計算します。添字に依存する多項式係数の漸化式では、生成コードも順に項を計算するため、大きな `max_index` を指定すれば常に高速に解けるわけではありません。
-
-### MultiSequenceProblem
-
-入力が非負整数の組で、答えを `f(N, M)` などの多変数の数列として扱う問題に使います。例えば、縦 `N`・横 `M` マスだけ下・右へ進む、`(0, 0)` から `(N, M)` までの経路数です。`N = 2`, `M = 3` なら答えは `10` です。
-
-愚直解の形は `F naive(const std::vector<std::size_t>& point)` です。先に軸の順番を決め、例では `point[0]` を `N`、`point[1]` を `M` として計算します。小さいグリッドを探索するなどして、各組の答えを返してください。
-
-```cpp
-naive2dp::MultiSequenceProblem<F> problem;
-problem.oracle = naive;
-problem.oracle_max_indices = {8, 8};
-problem.max_indices = {1000, 1000};
-```
-
-`oracle_max_indices` は各軸について愚直解で評価してよい上限、`max_indices` は実入力の上限です。例では学習時に `0 <= N, M <= 8` の答えを評価します。標準入力は宣言した軸順に `N M`、生成コードからは `evaluate(std::vector<std::size_t>{N, M})` と呼びます。
-
-各軸に沿う漸化式を学習して、宣言した軸順で答えを延長します。評価に必要な点数は各軸の大きさの積になる場合もあり、複数の整数を受け取るすべての問題を高速化できるわけではありません。
-
-### TropicalWordProblem
-
-文字列に対して、操作回数・費用・得点などの最小値または最大値を求める問題に使います。例えば「`0`, `1` 列の隣り合う2文字を同時に反転して、すべて `0` にする最小回数」です。`"101"` は2回で実現でき、`"100"` は実現できません。
-
-愚直解の形は `std::optional<naive2dp::Integer> naive(std::string_view s)` です。この例なら BFS で最短の操作回数を返し、到達不能なら `std::nullopt` を返します。空文字列の答えは `Integer(0)` です。
-
-```cpp
-naive2dp::TropicalWordProblem problem;
-problem.alphabet = "01";
-problem.oracle = naive;
-problem.minimize = true;
-problem.oracle_max_length = 10;
-problem.max_length = 200000;
-```
-
-`minimize = true` なら最小化、`false` なら最大化です。標準入力は `N S` で、`io` も指定できます。生成コードの `evaluate(S)` も `std::optional` を返します。標準の出力は、到達可能ならその値、到達不能なら `IMPOSSIBLE` です。問題の出力が `-1` などの場合は Custom を使います。
-
-状態の候補から、加算と最小値・最大値で遷移するモデルを学習します。この方式では、一般の問題について学習の収束や最小状態数は保証していません。
-
-### TropicalNumericProblem
-
-数値の配列に対して、費用や得点の最小値・最大値を求める問題に使います。例えば「隣り合う位置を同時に選ばず、選んだ要素の和を最大にする」問題です。何も選ばなくてもよいとすると、`A = [3, 5, 4]` の答えは `3 + 4 = 7`、空の配列の答えは `0` です。
-
-愚直解の形は `std::optional<naive2dp::Integer> naive(const naive2dp::NumericWord& a)` です。この例なら部分集合を全列挙して、選んだ位置が隣り合わないものの和の最大値を返します。
-
-```cpp
-naive2dp::TropicalNumericProblem problem;
-problem.minimum = -1000000000;
-problem.maximum = 1000000000;
-problem.oracle = naive;
-problem.minimize = false;
-problem.oracle_max_length = 6;
-```
-
-`minimum`・`maximum` は各要素の値域です。長さの学習上限は `oracle_max_length` で指定します。この型には `max_length` のメンバはありません。標準入力は `N` に続く `N` 個の値、生成コードの計算関数は `evaluate(A)` です。到達不能の表現と `minimize` の意味は `TropicalWordProblem` と同じです。
-
-各要素の値に対して、区分的な一次式を使った min/max-plus の遷移を学習します。数値を受け取る一般の最適化問題を扱えるわけではありません。
+---
 
 ## 答えの数値型
 
-| 型 | 用途 |
+| 答えの求め方 | 指定する型 |
 |---|---|
-| `ModInt<P>` | 素数 `P` を法とする剰余 |
-| `Integer` | 多倍長整数。`boost::multiprecision::cpp_int` |
-| `Rational` | 厳密な有理数。`boost::multiprecision::cpp_rational` |
+| 素数 P で割った余り | `ModInt<P>` |
+| 正確な整数（多倍長） | `Integer`（`boost::multiprecision::cpp_int`）。文字列なら `IntegerWordProblem` |
+| 素数でない法や、実行時に与えられる法で割った余り | `Integer` ＋ `output_modulus` または `runtime_modulus`（`IntegerWordProblem`・`NumericProblem<Integer>`） |
+| 厳密な有理数 | `Rational`（`boost::multiprecision::cpp_rational`） |
+| 最小値・最大値 | `std::optional<Integer>`（Tropical 系の型）。到達不能は `std::nullopt` |
 
-整数出力の文字列には `IntegerWordProblem` を使い、愚直解から `Integer` を返します。整数の木・数列などでは、学習時に厳密な有理数演算へ昇格します。
+- 整数の答えの木・数列などは、学習時に有理数の演算へ昇格して計算します。
+- `output_modulus` と `runtime_modulus` は 64 ビット以下の法に対応し、積は 128 ビットで計算します。
+- 剰余の愚直解から学習したモデルは、その愚直解と同じ法でしか使えません。
+- 生成コードは、数値型や計算内容に応じて ac-library や Boost を include します。Boost が標準の include パスにない場合は、提出コードのコンパイルにも `-I/path/to/boost/include` を追加します。
 
-整数出力の文字列・数値列で、答えを固定の法で出力する場合は `output_modulus`、実行時に法を入力する場合は `runtime_modulus = true` を指定します。実行時の法を持つ文字列では、あわせて `io = WordIO::LengthModulusWord` を指定すると入力形式が `N M S` になります。剰余の愚直解から学んだモデルは、その愚直解と同じ法で使います。
-
-最小化・最大化の愚直解は `std::optional<Integer>` を返します。到達不能は `std::nullopt`、最小化は `minimize = true`、最大化は `false` です。標準の出力では、到達不能を `IMPOSSIBLE` と表示します。問題で別の表示が必要なら Custom で出力を指定してください。
-
-生成コードは数値型や計算に応じて ac-library・Boost を include します。Boost が標準の include パスにない場合は、提出コードのコンパイルにも `-I/path/to/boost/include` を追加します。
+---
 
 ## 学習の設定と結果
 
-既定の予算は、学習と検証を合わせて300秒、メモリ512 MiBです。変更する場合は `Options` を `run` に渡します。
+### 予算と検証の設定
+
+`Options` を `run` に渡すと、学習の予算や検証の量を変更できます。
 
 ```cpp
 naive2dp::Options options;
 options.time_limit = chrono::seconds(60);
 options.memory_limit = 512ULL << 20;
-options.seed = 12345;
-return naive2dp::run(problem, options);
+return naive2dp::run(problem, options);   // naive_main もあれば run(problem, naive_main, options)
 ```
 
-独自の愚直実行関数も指定する場合は `run(problem, naive_main, options)` とします。時間・メモリの予算は学習・検証に適用されます。時間上限は問い合わせ間で確認する方式のため、実行中の愚直解の呼び出しは中断しません。
+| 設定 | 既定値 | 意味 |
+|---|---|---|
+| `time_limit` | 300 秒 | 学習と検証を合わせた時間の上限。問い合わせの合間に確認するため、実行中の愚直解は中断しない |
+| `memory_limit` | 512 MiB | メモリの上限 |
+| `seed` | 固定値 | ランダム検証の乱数の種 |
+| `exhaustive_cases` | 2048 | 小さい入力から順に全列挙で検証する件数の上限 |
+| `random_cases` | 256 | ランダムな入力で検証する件数 |
+| `max_states` | 512 | 学習する状態数の上限 |
+| `max_degree` | 8 | 値・パラメータ・漸化式の係数などに使う多項式の最大次数 |
+| `max_recurrence_order` | 16 | 漸化式の最大階数 |
+| `max_recurrence_steps` | 10^7 | 係数が添字に依存する漸化式で、順に計算してよい項数 |
+| `oracle_source` | CMake 経由では学習用ソース、それ以外では空 | 生成コードにコメントとして記録するソース |
 
-学習結果をプログラムから扱うには `learn(problem, options)` を使います。戻り値の `status` は次のいずれかです。
+### 学習結果を詳しく見る
+
+状態数や問い合わせ回数を確認するには、`run` の代わりに `learn` を呼んで結果を表示します。
+
+```cpp
+auto result = naive2dp::learn(problem);
+cerr << naive2dp::status_name(result.status)
+     << " states=" << result.statistics.states
+     << " oracle_calls=" << result.statistics.oracle_calls
+     << " : " << result.message << '\n';
+return 0;
+```
+
+このソースで `./learn.sh` を実行すると、結果が端末に表示されます（`solver.cpp` は空になります）。確認が終わったら `return naive2dp::run(problem);` に戻してください。
+
+`learn` の戻り値の `status` は、次のいずれかです。`run` は `Validated` または `Certified` のときにコードを生成し、それ以外は理由を標準エラー出力に表示して終了コード 1 を返します。
 
 | 状態 | 意味 |
 |---|---|
-| `Validated` | 独立した反例探索を通過。全入力との同値性は未証明 |
-| `Certified` | 宣言した有限領域の完全検証、または既知の次元上界を仮定した検証を完了 |
-| `NotFound` | 予算内に採用可能なモデルを得られなかった |
-| `OracleError` | 愚直解の失敗や仕様の不整合 |
+| `Certified` | 宣言した有限の入力範囲をすべて検証した。または、宣言した状態数の上界を仮定して検証を完了した |
+| `Validated` | 独立した反例探索を通過した。すべての入力での一致は証明されていない |
+| `NotFound` | 予算内に採用できるモデルが見つからなかった |
+| `OracleError` | 愚直解が失敗した、または設定に矛盾がある |
 
-`run` は `Validated` または `Certified` のときにコードを生成します。失敗した場合は理由を標準エラー出力に表示し、終了コード1を返します。`NotFound` なら愚直解のサイズ上限や学習予算、適用できるモデルの種類を確認し、`OracleError` なら空入力を含めた愚直解の動作と登録した仕様を確認してください。
+モデルを直接扱う関数として、`learn(problem, options)`、`verify(model, problem, options)`、`emit_cpp(result, problem)` もあります。
 
-モデルを直接使う場合の操作は `learn(problem, options)`、`verify(model, problem, options)`、`emit_cpp(result, problem)` です。検証は愚直解の出力との一致を調べるため、愚直解自体の正しさはサンプルなどで確認してください。
+### 文字列型の追加設定
 
-有限文字集合には Hankel 基底、数値列には共通の基底での多項式補間、木には部分木と穴付き文脈、最適化には min/max-plus、数列には線形漸化式を使います。学習できるのは、これらの表現で扱える問題です。
+`WordProblem`（一部は `IntegerWordProblem` も）には、次の設定もあります。
+
+| 設定 | 意味 |
+|---|---|
+| `boolean_output` | 答えが 0・1 であることを確認し、状態遷移表（DFA）の学習も試す |
+| `empty_is_valid = false` | 空文字列を愚直解に渡さず、答えを 0 とみなす |
+| `dimension_bound` | 元の関数の状態数の上界がわかっている場合に指定する。上界 D と学習した状態数 r に対し、長さ D + r − 1 までの全文字列を愚直解のサイズ上限と `exhaustive_cases` の件数内で検証できれば、その上界を仮定して `Certified` になる。観測したランクが上界を超えると `OracleError` になる |
+
+---
 
 ## ビルドと外部プロジェクトでの利用
 
-学習用ソースからは、そのソースと同じディレクトリにあるヘッダと、同梱の ac-library を include できます。追加の include パスは CMake で設定します。複数のパスは `;` で区切ります。
+学習用ソースからは、そのソースと同じディレクトリにあるヘッダと、同梱の ac-library を include できます。ほかの include パスは CMake で追加します。複数のパスは `;` で区切ります。
 
 ```sh
 cmake -S . -B build \
@@ -638,36 +1049,57 @@ cmake -S . -B build \
 
 設定は `build/` に保存され、次回以降の `learn.sh`・`naive.sh` でも使われます。
 
-CMake プロジェクトからは `add_subdirectory` で追加し、`naive2dp::naive2dp` をリンクできます。インストールして使う場合は、次のコマンドを実行します。
+CMake プロジェクトからは、`add_subdirectory` で追加して `naive2dp::naive2dp` をリンクできます。インストールして使う場合は、次のコマンドを実行します。
 
 ```sh
 cmake --install build --prefix /path/to/prefix
 ```
 
-利用側では `find_package(naive2dp CONFIG REQUIRED)` と `naive2dp::naive2dp` を使います。Boost は利用側にも必要です。ac-library はインストール対象に含めないため、生成コードをコンパイルする際に別途 include パスを指定してください。
+利用側では `find_package(naive2dp CONFIG REQUIRED)` と `naive2dp::naive2dp` を使います。Boost は利用側にも必要です。ac-library はインストール対象に含まれないため、生成コードのコンパイル時に別途 include パスを指定してください。
 
-ヘッダを直接使う場合は `-I/path/to/naive2dp/include` を指定します。コード生成に使う clang-format のパスは、環境変数 `NAIVE2DP_CLANG_FORMAT` でも設定できます。
+ヘッダを直接使う場合は、`-I/path/to/naive2dp/include` を指定します。コード生成に使う clang-format のパスは、環境変数 `NAIVE2DP_CLANG_FORMAT` でも設定できます。
 
 ## 生成コードに記録される情報
 
-`solver.cpp` の include 群の後には、naive2dp の出典 URL、生成手順の説明、生成に使った学習用ソースがコメントとして記録されます。`learn.sh` では、ビルド時点のソースを自動で取り込みます。学習用ソースに書いたコードはコメントとしても提出ファイルに含まれます。
+`solver.cpp` には、1 行目の学習結果に加えて、include 群の後に次の情報がコメントとして記録されます。
 
-独自のビルド方法でコードを生成する場合は、`Options::oracle_source` に記録したい学習用ソースを渡します。
+- naive2dp の出典 URL
+- 生成手順の説明
+- 生成に使った学習用ソース（`learn.sh` は、ビルド時点のソースを自動で取り込みます）
 
-出典 URL の既定値は `https://github.com/add-nine/naive2dp` です。特定のコミットなどを参照する場合は CMake で変更できます。
+学習用ソースに書いたコードは、コメントとして提出ファイルに含まれます。独自のビルド方法でコードを生成する場合は、`Options::oracle_source` に記録したいソースを渡します。
+
+出典 URL の既定値は `https://github.com/add-nine/naive2dp` です。特定のコミットなどを参照する場合は、CMake で変更できます。
 
 ```sh
 cmake -S . -B build \
     -DNAIVE2DP_SOURCE_URL=https://github.com/USER/naive2dp/tree/COMMIT
 ```
 
-`USER` と `COMMIT` を参照先に置き換えてください。
+`USER` と `COMMIT` は参照先に置き換えてください。
+
+## 学習のしくみ
+
+各型は、それぞれ決まった表現の DP を、愚直解への問い合わせから復元します。学習できるのは、これらの表現で小さく表せる問題です。
+
+| 型 | 学習する表現 |
+|---|---|
+| 文字列の型 | 重み付きオートマトン。Hankel 行列の基底から状態と遷移を復元する |
+| `NumericProblem` | 遷移の係数が値の多項式である重み付きオートマトン。共通の基底で多項式補間する |
+| `OrderedNumericProblem`・`PermutationProblem` | 比較記号列の上のオートマトン。部分列の寄与を包含排除で取り出し、Fenwick 木で集計する |
+| `ParametricWordProblem`・`IndexedWordProblem` | 遷移の係数がパラメータの多項式、または生成関数であるオートマトン |
+| `IndexedNumericProblem` | 4 種類の決まった生成関数の形 |
+| `TreeProblem` | 部分木と穴付き文脈による木オートマトン |
+| Tropical 系の型 | min/max-plus オートマトン |
+| `SequenceProblem`・`MultiSequenceProblem` | 定数係数または多項式係数の線形漸化式 |
+
+検証では、学習に使っていない入力も含めて愚直解の出力と比べます。検証は愚直解との一致を調べるものなので、愚直解自体の正しさはサンプルなどで確認してください。
 
 ## ライセンス
 
-naive2dp 本体、ドキュメント、雛形の `problem.cpp`、生成コード中の本ライブラリ由来のテンプレート部分は [CC0 1.0 Universal](LICENSE) で公開します。
+naive2dp 本体、ドキュメント、雛形の `problem.cpp`、生成コード中の本ライブラリ由来のテンプレート部分は、[CC0 1.0 Universal](LICENSE) で公開します。
 
-外部ライブラリには各ライブラリのライセンスが適用されます。利用者が与える愚直コード・補助関数・独自の `main` は、その権利者の条件に従います。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+外部ライブラリには、各ライブラリのライセンスが適用されます。利用者が与える愚直コード・補助関数・独自の `main` は、その権利者の条件に従います。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
 ## 謝辞と参考資料
 
