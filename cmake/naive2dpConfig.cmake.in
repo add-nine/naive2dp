@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Boost CONFIG REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/naive2dpTargets.cmake")
+find_program(NAIVE2DP_CLANG_FORMAT NAMES clang-format clang-format-23)
+if(NAIVE2DP_CLANG_FORMAT)
+  set_property(TARGET naive2dp::naive2dp APPEND PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "NAIVE2DP_CLANG_FORMAT_EXECUTABLE=\"${NAIVE2DP_CLANG_FORMAT}\"")
+endif()
+check_required_components(naive2dp)

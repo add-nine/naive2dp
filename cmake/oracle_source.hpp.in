@@ -1,0 +1,9 @@
+#pragma once
+
+#include <string_view>
+
+namespace naive2dp::detail {
+
+inline constexpr std::string_view default_oracle_source = R"@NAIVE2DP_ORACLE_DELIMITER@(@NAIVE2DP_ORACLE_SOURCE@)@NAIVE2DP_ORACLE_DELIMITER@";
+
+} // namespace naive2dp::detail

@@ -1,0 +1,27 @@
+BasedOnStyle: LLVM
+
+IndentWidth: 4
+ContinuationIndentWidth: 4
+UseTab: Never
+
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+
+ColumnLimit: 0
+BreakTemplateDeclarations: Leave
+SeparateDefinitionBlocks: Always
+WrapNamespaceBodyWithEmptyLines: Always
+ReflowComments: false
+
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortLoopsOnASingleLine: true
+AllowShortBlocksOnASingleLine: Always
+AllowShortFunctionsOnASingleLine: None
+AllowShortLambdasOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: true
+
+SkipMacroDefinitionBody: true
+
+ReferenceAlignment: Left
+PackConstructorInitializers: Never
+BreakConstructorInitializers: BeforeComma

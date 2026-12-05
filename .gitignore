@@ -1,0 +1,5 @@
+/build*/
+/solver.cpp
+/naive
+*.o
+.DS_Store
