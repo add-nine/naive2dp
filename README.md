@@ -6,7 +6,7 @@
 
 ## 必要な環境
 
-- C++23 と `std::println` に対応したコンパイラ・標準ライブラリ（GCC 15 で動作確認）
+- `<bits/stdc++.h>` と C++23 の `std::println` を利用できるコンパイラ・標準ライブラリ（GCC 15 で動作確認）
 - Boost のヘッダ
 - CMake 3.20 以上
 - clang-format 23
@@ -74,15 +74,17 @@ printf '4\nAABB\n' | ./build/solver
 `problem.cpp` の愚直解と設定を書き換えます。問題ごとに別のソースを作ることもできます。文字列の問題なら、次の形が基本です。
 
 ```cpp
-#include <iostream>
+#include <bits/stdc++.h>
 #include <naive2dp/naive2dp.hpp>
+
+using namespace std;
 
 using F = naive2dp::ModInt<1000000007>;
 
-F naive(std::string_view s) {
+F naive(string_view s) {
     F answer(0);
-    for (std::size_t i = 0; i < s.size(); ++i)
-        for (std::size_t j = i + 1; j < s.size(); ++j)
+    for (size_t i = 0; i < s.size(); ++i)
+        for (size_t j = i + 1; j < s.size(); ++j)
             if (s[i] == 'A' && s[j] == 'B') answer += F(1);
     return answer;
 }
@@ -99,6 +101,8 @@ int main() {
 ```
 
 `naive` は入力を引数で受け、答えを返す関数です。入出力処理は別に指定するため、この関数では標準入力・標準出力を使いません。既存の愚直解がある場合は、その計算部分を関数に取り出してください。
+
+雛形と生成される提出コードは、`#include <bits/stdc++.h>` と `using namespace std;` を使います。標準ライブラリの型や関数は、`vector`・`string`・`cin`・`println` のように `std::` を省略して書けます。Custom の入出力処理でも同じように使えます。
 
 | 設定 | 指定する内容 |
 |---|---|
@@ -174,15 +178,17 @@ cd /path/to/work
 次の内容を `custom.cpp` に保存してください。この例も、各文字列の部分列 `AB` の個数を数えます。
 
 ```cpp
-#include <iostream>
+#include <bits/stdc++.h>
 #include <naive2dp/naive2dp.hpp>
+
+using namespace std;
 
 using F = naive2dp::ModInt<1000000007>;
 
-F naive(std::string_view s) {
+F naive(string_view s) {
     F answer(0);
-    for (std::size_t i = 0; i < s.size(); ++i)
-        for (std::size_t j = i + 1; j < s.size(); ++j)
+    for (size_t i = 0; i < s.size(); ++i)
+        for (size_t j = i + 1; j < s.size(); ++j)
             if (s[i] == 'A' && s[j] == 'B') answer += F(1);
     return answer;
 }
@@ -199,12 +205,12 @@ int main() {
     problem.custom_main = R"cpp(
 int main() {
     int T;
-    if (!(std::cin >> T)) return 1;
+    if (!(cin >> T)) return 1;
     while (T--) {
         int N;
-        std::string S;
-        std::cin >> N >> S;
-        std::cout << naive2dp::evaluate(S) << '\n';
+        string S;
+        cin >> N >> S;
+        cout << naive2dp::evaluate(S) << '\n';
     }
     return 0;
 }
@@ -213,12 +219,12 @@ int main() {
     // 手元で愚直解を実行するときの入出力
     auto naive_main = [&]() -> int {
         int T;
-        if (!(std::cin >> T)) return 1;
+        if (!(cin >> T)) return 1;
         while (T--) {
             int N;
-            std::string S;
-            std::cin >> N >> S;
-            std::cout << naive(S) << '\n';
+            string S;
+            cin >> N >> S;
+            cout << naive(S) << '\n';
         }
         return 0;
     };
@@ -270,7 +276,7 @@ g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o build/solver
 
 提出用の `custom_main` からは `naive2dp::evaluate` を呼びます。文字列なら `evaluate(S)`、数値列なら `evaluate(A)`、全体パラメータ付き文字列なら `evaluate(S, P)`、添字付きなら `evaluate(S, K)` や `evaluate(A, K)` です。木では `evaluate(labels, parent)`、数列では `evaluate(N)`、多変数の数列では `evaluate(point)` を使います。
 
-生成先には、学習用の `naive` や型別名 `F`、学習用ソースに書いた補助関数は定義されません。生成側の数値型は `naive2dp::V` です。最小化・最大化の `evaluate` は `std::optional<naive2dp::V>` を返すため、値の有無を調べて到達不能時の出力を指定します。提出用の入出力に別のヘッダや補助関数が必要な場合は、それらも `custom_main` の文字列に含めてください。
+生成先には、学習用の `naive` や型別名 `F`、学習用ソースに書いた補助関数は定義されません。生成側の数値型は `naive2dp::V` です。最小化・最大化の `evaluate` は `std::optional<naive2dp::V>` を返すため、値の有無を調べて到達不能時の出力を指定します。提出用の入出力に標準ライブラリ以外のヘッダや補助関数が必要な場合は、それらも `custom_main` の文字列に含めてください。
 
 ## 対応する入力と登録型
 
@@ -393,16 +399,18 @@ problem.max_length = 200000;
 次は、そのまま `problem.cpp` として使える完全な例です。
 
 ```cpp
-#include <iostream>
+#include <bits/stdc++.h>
 #include <naive2dp/naive2dp.hpp>
+
+using namespace std;
 
 using F = naive2dp::ModInt<998244353>;
 
-F naive(std::string_view s, std::size_t k) {
+F naive(string_view s, size_t k) {
     F answer(0);
-    for (std::size_t mask = 0; mask < (std::size_t(1) << s.size()); ++mask) {
-        std::size_t sum = 0;
-        for (std::size_t i = 0; i < s.size(); ++i)
+    for (size_t mask = 0; mask < (size_t(1) << s.size()); ++mask) {
+        size_t sum = 0;
+        for (size_t i = 0; i < s.size(); ++i)
             if ((mask >> i) & 1) sum += s[i] == 'A' ? 1 : 2;
         if (sum == k) answer += F(1);
     }
@@ -416,8 +424,8 @@ int main() {
     problem.oracle_max_length = 8;
     problem.max_length = 2000;
     problem.max_support = 4000;
-    problem.support_bound = [](std::string_view s) {
-        std::size_t sum = 0;
+    problem.support_bound = [](string_view s) {
+        size_t sum = 0;
         for (char c : s) sum += c == 'A' ? 1 : 2;
         return sum;
     };
@@ -596,7 +604,7 @@ problem.oracle_max_length = 6;
 
 ```cpp
 naive2dp::Options options;
-options.time_limit = std::chrono::seconds(60);
+options.time_limit = chrono::seconds(60);
 options.memory_limit = 512ULL << 20;
 options.seed = 12345;
 return naive2dp::run(problem, options);

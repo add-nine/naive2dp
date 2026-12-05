@@ -34,13 +34,13 @@ std::string scalar_cpp(bool runtime_modulus = false, std::optional<std::uint64_t
         throw std::invalid_argument("output modulus must be positive");
     }
     std::ostringstream out;
-    out << "#include <algorithm>\n#include <array>\n#include <cstdint>\n#include <functional>\n#include "
-           "<iostream>\n#include <iterator>\n#include <limits>\n#include <optional>\n#include <print>\n#include <stdexcept>\n#include "
-           "<span>\n#include <string>\n#include <string_view>\n#include <tuple>\n#include "
-           "<utility>\n#include <vector>\n";
+    out << "#include <bits/stdc++.h>\n";
     bool acl = acl_scalar<F>(runtime_modulus, output_modulus);
+    if (acl) out << "#include <atcoder/modint>\n";
+    else if (!runtime_modulus && !output_modulus) out << "#include <boost/multiprecision/cpp_int.hpp>\n";
+    out << "\nusing namespace std;\n\nnamespace naive2dp {\n\n";
     if (acl) {
-        out << "#include <atcoder/modint>\nnamespace naive2dp {\n\nusing V=atcoder::static_modint<"
+        out << "using V=atcoder::static_modint<"
             << *output_modulus << ">;\n"
             << R"cpp(
 // 埋め込んだ整数・有理数の係数を文字列から復元
@@ -56,7 +56,7 @@ V coef(std::string_view text) {
 std::ostream& operator<<(std::ostream& out, V value) { return out << value.val(); }
 )cpp";
     } else if (runtime_modulus || output_modulus) {
-        out << "namespace naive2dp {\n\n// 64 bit の法に対応する剰余演算。積は 128 bit で計算する\nstruct ModInt {\n"
+        out << "// 64 bit の法に対応する剰余演算。積は 128 bit で計算する\nstruct ModInt {\n"
             << (runtime_modulus ? "inline static std::uint64_t mod="
                                 : "inline static constexpr std::uint64_t mod=")
             << output_modulus.value_or(1) << "ULL;\n"
@@ -140,7 +140,6 @@ friend std::ostream& operator<<(std::ostream& o, ModInt x) { return o << x.value
 ;
 )cpp" << "using V=ModInt;\nCONSTEXPR V coef(std::string_view text){return V(text);}\n";
     } else {
-        out << "#include <boost/multiprecision/cpp_int.hpp>\nnamespace naive2dp {\n\n";
         if constexpr (std::is_same_v<F, Rational>) {
             out << "// 有理数の係数と答えを正確に計算する\nusing V=boost::multiprecision::cpp_rational;\n";
         } else {
