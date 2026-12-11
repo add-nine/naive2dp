@@ -182,7 +182,7 @@ using ProblemSpec = typename ProblemFor<Input, Value>::type;
 template <class F>
 using ModelIR = std::variant<LinearWordModel<F>, NumericModel<F>, OrderedNumericModel<F>, IndexedWordModel<F>, IndexedNumericModel<F>,
                              TreeModel<F>, TropicalWordModel, TropicalNumericModel, RecurrenceModel<F>,
-                             MultiRecurrenceModel<F>, ParametricWordModel<F>, RegisterModel<F>,
+                             MultiRecurrenceModel<F>, ParametricWordModel<F>, RegisterModel<F>, SubsequenceHistoryModel,
                              MaximumSubsequenceScore, UniqueSubsequenceCount<F>, DistinctIntervalCount, MinimumMergeCost,
                              SubsetSumCount<F>, ConnectedSubtreeCount<F>, detail::SegmentModel, detail::QueryModel, detail::SplitModel, GridModel<F>>;
 using Budget = detail::Budget;

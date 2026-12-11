@@ -1,6 +1,7 @@
 #pragma once
 
 #include "codegen.hpp"
+#include "codegen/history.hpp"
 #include "detail/replay.hpp"
 #include "detail/segment_search.hpp"
 #include "input.hpp"
@@ -582,6 +583,46 @@ bool try_segment(const P& s, Probe& probe, Sample sample, std::vector<long long>
     return true;
 }
 
+template <class F, class Probe, class Sample>
+bool try_history(const TextInput& s, Probe& probe, Sample sample) {
+    if (s.operation != TextOperation::Evaluate || s.minimum > 1 || probe.horizon < 3 ||
+        s.alphabet.size() < 2 || s.alphabet.size() > SubsequenceHistoryModel::max_letters) return false;
+    auto query = [&](const std::string& w) { return probe.query(w); };
+    for (bool empty : {false, true}) {
+        if (s.minimum == 0 && query("") != F(int(empty))) continue;
+        auto model = fit_history<F>(s.alphabet, probe.horizon, empty, query);
+        if (!model) continue;
+        auto states = 1U + model->needs_rejected();
+        if (states > probe.budget.options.max_states) continue;
+        auto masks = std::size_t(1) << s.alphabet.size();
+        if (2 * masks * (s.alphabet.size() + 1) * sizeof(std::uint64_t) > probe.remaining().memory_limit) return false;
+        // Exercise every pair of letter names, including the least frequently sampled ones.
+        for (char x : s.alphabet)
+            for (char y : s.alphabet)
+                if (x != y) query(std::string{x, y, x});
+        auto predict = [m = *model](const std::string& w) -> F {
+            if (w.size() < 63) return F(static_cast<long long>(m.template evaluate<std::uint64_t>(w)));
+            return m.template evaluate<F>(w);
+        };
+        LearnResult<SubsequenceHistoryModel> r;
+        r.model = *model;
+        r.status = Status::Validated;
+        r.seed = probe.budget.options.seed;
+        r.options = probe.budget.options;
+        if (!check_independent(probe, r, sample, probe.horizon, s, predict)) continue;
+        r.message = "部分列の使用済み文字集合と末尾による遷移（集合マスク最大 " + std::to_string(masks) + " 通り）";
+        r.statistics = probe.budget.stats;
+        r.statistics.states = states;
+        r.statistics.elapsed_seconds = probe.budget.elapsed();
+        explain_result(r);
+        auto main = auto_main<F>(s);
+        auto cpp = result_comment(r) + scalar_cpp<F>(s.runtime_modulus) + history_body(*model) + main;
+        probe.offer(r, format_cpp(cpp, main, provenance_comment(r)), predict, masks * states, masks * (1 + s.alphabet.size()) * states);
+        return true;
+    }
+    return false;
+}
+
 template <class F, class Fn>
 int learn_auto(const TextInput& s, Fn naive, bool boolean, const Options& options) {
     SharedObservations<std::string, F> probe(naive, options);
@@ -609,7 +650,8 @@ int learn_auto(const TextInput& s, Fn naive, bool boolean, const Options& option
     };
     std::string reason;
     if constexpr (!optional_integer<F>) {
-        for (auto n = std::min(std::max(min, std::size_t(8)), probe.horizon);; n = std::min(n + 2, probe.horizon)) {
+        auto first_horizon = std::min(std::max(min, std::size_t(8)), probe.horizon);
+        for (auto n = first_horizon;; n = std::min(n + 2, probe.horizon)) {
             if constexpr (std::is_same_v<F, Integer>) {
                 IntegerWordProblem p;
                 set(p, n);
@@ -625,6 +667,7 @@ int learn_auto(const TextInput& s, Fn naive, bool boolean, const Options& option
                 p.custom_main = auto_main<F>(s);
                 if (try_problem(p, probe, sample, s, reason)) break;
             }
+            if (n == first_horizon && !boolean && try_history<F>(s, probe, sample)) break;
             if (n == probe.horizon) break;
         }
     }
