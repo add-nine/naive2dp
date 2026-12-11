@@ -8,7 +8,17 @@ namespace naive2dp {
 namespace detail {
 
 inline std::string linear_runtime(bool literal = false, bool extras = true) {
-    return (extras ? matrix_runtime() : "") + word_runtime(literal, extras);
+    return (extras ? matrix_runtime() : "") + word_runtime(literal, extras, extras);
+}
+
+inline std::pair<bool, bool> word_extras(WordIO io, WordExecution execution) {
+    if (io != WordIO::Custom) return {false, false};
+    return {execution == WordExecution::Full || execution == WordExecution::Repeat,
+            execution == WordExecution::Full || execution == WordExecution::Range};
+}
+
+inline std::string linear_runtime(bool literal, bool repeats, bool ranges) {
+    return (repeats || ranges ? matrix_runtime() : "") + word_runtime(literal, repeats, ranges);
 }
 
 template <class F>
@@ -152,13 +162,13 @@ std::string emit_cpp(const LearnResult<LinearWordModel<F>>& result, const WordPr
             throw std::invalid_argument("runtime modulus requires an integer model");
         }
     }
-    bool extras = problem.io == WordIO::Custom;
+    auto [repeats, ranges] = detail::word_extras(problem.io, problem.execution);
     std::ostringstream out;
     out << detail::result_comment(result);
-    if (extras) out << "#include <atcoder/segtree>\n";
+    if (ranges) out << "#include <atcoder/segtree>\n";
     out << detail::scalar_cpp<F>()
-        << detail::linear_runtime(detail::constexpr_scalar<F>(), extras);
-    detail::emit_linear_model(out, *result.model, false, {}, extras);
+        << detail::linear_runtime(detail::constexpr_scalar<F>(), repeats, ranges);
+    detail::emit_linear_model(out, *result.model, false, {}, repeats);
     out << "}\nusing namespace naive2dp;\n"
         << detail::word_main<F>(problem.io, problem.custom_main);
     return detail::format_cpp(out.str(), problem.custom_main, detail::provenance_comment(result));
@@ -166,13 +176,13 @@ std::string emit_cpp(const LearnResult<LinearWordModel<F>>& result, const WordPr
 
 inline std::string emit_cpp(const LearnResult<LinearWordModel<Integer>>& result,
                             const IntegerWordProblem& p) {
-    bool extras = p.io == WordIO::Custom;
+    auto [repeats, ranges] = detail::word_extras(p.io, p.execution);
     std::ostringstream out;
     out << detail::result_comment(result);
-    if (extras) out << "#include <atcoder/segtree>\n";
+    if (ranges) out << "#include <atcoder/segtree>\n";
     out << detail::scalar_cpp<Integer>(p.runtime_modulus, p.output_modulus)
-        << detail::linear_runtime(detail::constexpr_scalar<Integer>(p.runtime_modulus, p.output_modulus), extras);
-    detail::emit_linear_model(out, *result.model, p.runtime_modulus, p.output_modulus, extras);
+        << detail::linear_runtime(detail::constexpr_scalar<Integer>(p.runtime_modulus, p.output_modulus), repeats, ranges);
+    detail::emit_linear_model(out, *result.model, p.runtime_modulus, p.output_modulus, repeats);
     out << "}\nusing namespace naive2dp;\n"
         << detail::word_main<Integer>(p.io, p.custom_main, p.runtime_modulus, p.output_modulus);
     return detail::format_cpp(out.str(), p.custom_main, detail::provenance_comment(result));

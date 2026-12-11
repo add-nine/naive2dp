@@ -110,14 +110,18 @@ std::string result_comment(const LearnResult<Model>& r) {
     if (!r) {
         throw std::invalid_argument("code generation requires a Validated or Certified result");
     }
-    return "// naive2dp: " + std::string(status_name(r.status)) + "\n";
+    auto comment = "// naive2dp: " + std::string(status_name(r.status)) + "\n";
+    if (r.status == Status::Certified && !r.validation.certificate.empty())
+        comment += "// " + r.validation.certificate + "\n";
+    return comment;
 }
 
 template <class Model>
-std::string provenance_comment(const LearnResult<Model>& r) {
+std::string provenance_comment(const LearnResult<Model>& r, bool learned = true) {
     std::ostringstream out;
-    out << "// 愚直解をもとに代数的な推定を行い、dp を自動で生成します。\n"
-           "// 全工程がルールベースのアルゴリズムによって行われています。\n"
+    out << (learned ? "// 愚直解をもとに代数的な推定を行い、dp を自動で生成します。\n"
+                    : "// 愚直解の探索と集計を等価な DP に変換します。\n");
+    out << "// 全工程がルールベースのアルゴリズムによって行われています。\n"
            "// 共通の補助関数などは naive2dp の生成テンプレートに由来します。\n";
 #ifdef NAIVE2DP_SOURCE_URL
     out << "// 詳細: " NAIVE2DP_SOURCE_URL "\n";

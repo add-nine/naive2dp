@@ -11,6 +11,11 @@ enum class WordIO { Word,
                     LengthModulusWord,
                     Custom };
 
+enum class WordExecution { Full,
+                           Scan,
+                           Repeat,
+                           Range };
+
 template <class F>
 struct WordProblem {
     std::string name = "word";
@@ -24,6 +29,7 @@ struct WordProblem {
     bool derived_oracle = false;
     WordIO io = WordIO::LengthWord;
     std::string custom_main;
+    WordExecution execution = WordExecution::Full;
 };
 
 struct DfaModel {

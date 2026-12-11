@@ -1,12 +1,14 @@
 #pragma once
 
 #include "../ordered.hpp"
+#include "endpoints.hpp"
 #include "word.hpp"
 
 namespace naive2dp {
 
 template <class F>
 std::string emit_cpp(const LearnResult<OrderedNumericModel<F>>& result, const OrderedNumericProblem<F>& p) {
+    if (result && result.model->mode == OrderMode::Endpoints) return detail::emit_endpoints(result, p);
     std::ostringstream out;
     out << detail::result_comment(result);
     const auto& m = *result.model;

@@ -2,6 +2,7 @@
 
 #include "../indexed.hpp"
 #include "common.hpp"
+#include "subset_sum.hpp"
 
 namespace naive2dp {
 
@@ -79,6 +80,17 @@ void add(Poly& a, const Poly& b) {
 template <class F>
 std::string emit_cpp(const LearnResult<IndexedNumericModel<F>>& r, const IndexedNumericProblem<F>& p) {
     std::ostringstream out;
+    if (r && r.model->kernel == IndexedKernel::OnePlusShift) {
+        out << detail::result_comment(r);
+        if constexpr (detail::subset_ntt<F>) out << "#include <atcoder/convolution>\n";
+        out << detail::scalar_cpp<F>() << detail::subset_sum_runtime<F>() << "}\nusing namespace naive2dp;\n";
+        if (!p.custom_main.empty()) out << p.custom_main;
+        else
+            out << "int main(){std::size_t N,K;std::cin>>N>>K;std::vector<long long>A(N);"
+                   "for(auto& x:A)std::cin>>x;"
+                << detail::print_answer<F>("evaluate(A,K)") << "}\n";
+        return detail::format_cpp(out.str(), p.custom_main, detail::provenance_comment(r));
+    }
     auto mode = static_cast<int>(r.model->kernel);
     bool fast_product = false;
     if constexpr (detail::prime_scalar<F>) {

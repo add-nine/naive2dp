@@ -1,5 +1,7 @@
 /build*/
 /solver.cpp
+/solver
 /naive
+.naive2dp.*/
 *.o
 .DS_Store

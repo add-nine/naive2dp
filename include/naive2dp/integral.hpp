@@ -295,6 +295,7 @@ struct IntegerWordProblem {
     std::optional<std::uint64_t> output_modulus;
     bool runtime_modulus = false;
     std::string custom_main;
+    WordExecution execution = WordExecution::Full;
 };
 
 inline LearnResult<LinearWordModel<Integer>> learn(const IntegerWordProblem& p, const Options& options = {}) {

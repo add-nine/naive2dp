@@ -178,6 +178,7 @@ struct IndexedNumericProblem {
     long long minimum = 0, maximum = 1000000000, oracle_max_value = 8;
     std::size_t oracle_max_length = 6, oracle_max_index = 32;
     std::string custom_main;
+    std::size_t min_length = 0, min_index = 0;
 };
 
 template <class F>
@@ -282,7 +283,7 @@ LearnResult<IndexedNumericModel<F>> learn(const IndexedNumericProblem<F>& p, con
     LearnResult<IndexedNumericModel<F>> result;
     detail::Budget budget(options);
     try {
-        if (!p.oracle || p.minimum < 0 || p.minimum > p.maximum || p.oracle_max_value < p.minimum) {
+        if (!p.oracle || p.minimum < 0 || p.minimum > p.maximum || p.oracle_max_value < p.minimum || p.min_length > p.oracle_max_length || p.min_index > p.oracle_max_index) {
             throw detail::OracleFailure("invalid indexed numeric specification");
         }
         auto upper = std::min(p.maximum, p.oracle_max_value);
@@ -303,7 +304,7 @@ LearnResult<IndexedNumericModel<F>> learn(const IndexedNumericProblem<F>& p, con
             ValidationReport report;
             bool okay = true;
             auto test = [&](const NumericWord& w, bool random) {
-                for (std::size_t k = 0; k <= p.oracle_max_index; ++k) {
+                for (std::size_t k = p.min_index; k <= p.oracle_max_index; ++k) {
                     auto key = std::to_string(k) + " " + detail::encode_numbers(w);
                     bool fresh = oracle.heldout(key);
                     auto expected = oracle(key, true);
@@ -320,7 +321,7 @@ LearnResult<IndexedNumericModel<F>> learn(const IndexedNumericProblem<F>& p, con
                     }
                 }
             };
-            test({}, false);
+            if (!p.min_length) test({}, false);
             std::vector<long long> probes{p.minimum, upper};
             for (long long x : {0LL, 1LL, 2LL}) {
                 if (p.minimum <= x && x <= upper) {
@@ -331,12 +332,12 @@ LearnResult<IndexedNumericModel<F>> learn(const IndexedNumericProblem<F>& p, con
                 if (!okay) {
                     break;
                 }
-                test({x}, false);
+                if (p.min_length <= 1) test({x}, false);
             }
             std::mt19937_64 rng(options.seed ^ 0x91d3eULL);
             std::uniform_int_distribution<long long> weight(p.minimum, upper);
             for (std::size_t t = 0; t < options.random_cases && okay; ++t) {
-                NumericWord w(t % 3 == 0 ? p.oracle_max_length : rng() % (p.oracle_max_length + 1));
+                NumericWord w(t % 3 == 0 ? p.oracle_max_length : p.min_length + rng() % (p.oracle_max_length - p.min_length + 1));
                 for (auto& x : w) {
                     x = weight(rng);
                 }

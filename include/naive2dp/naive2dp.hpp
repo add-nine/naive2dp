@@ -1,6 +1,10 @@
 #pragma once
 
+#include "auto_tree.hpp"
+#include "autolearn.hpp"
 #include "codegen.hpp"
+#include "codegen/queries.hpp"
+#include "grid.hpp"
 #include "indexed.hpp"
 #include "naive.hpp"
 #include "numeric.hpp"
@@ -8,6 +12,8 @@
 #include "parameter.hpp"
 #include "permutation.hpp"
 #include "recurrence.hpp"
+#include "reroot.hpp"
+#include "structured.hpp"
 #include "tree.hpp"
 #include "tropical.hpp"
 #include <variant>
@@ -176,7 +182,9 @@ using ProblemSpec = typename ProblemFor<Input, Value>::type;
 template <class F>
 using ModelIR = std::variant<LinearWordModel<F>, NumericModel<F>, OrderedNumericModel<F>, IndexedWordModel<F>, IndexedNumericModel<F>,
                              TreeModel<F>, TropicalWordModel, TropicalNumericModel, RecurrenceModel<F>,
-                             MultiRecurrenceModel<F>, ParametricWordModel<F>>;
+                             MultiRecurrenceModel<F>, ParametricWordModel<F>, RegisterModel<F>,
+                             MaximumSubsequenceScore, UniqueSubsequenceCount<F>, DistinctIntervalCount, MinimumMergeCost,
+                             SubsetSumCount<F>, ConnectedSubtreeCount<F>, detail::SegmentModel, detail::QueryModel, detail::SplitModel, GridModel<F>>;
 using Budget = detail::Budget;
 template <class Value>
 using Oracle = detail::Oracle<Value>;
@@ -208,6 +216,7 @@ int run(const P& problem, const Options& options = {}) {
     return run_naive(problem);
 #else
     auto result = learn(problem, options);
+    detail::explain_result(result);
     if (!result) {
         std::cerr << result.message << '\n';
         return 1;

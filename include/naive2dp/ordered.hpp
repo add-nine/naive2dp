@@ -17,7 +17,8 @@ struct OrderedNumericProblem {
 };
 
 enum class OrderMode { Adjacent,
-                       Subsequence };
+                       Subsequence,
+                       Endpoints };
 
 namespace detail {
 
@@ -77,23 +78,55 @@ inline std::optional<NumericWord> permutation_representative(std::string_view wo
 } // namespace detail
 
 template <class F>
+struct GapRecurrence {
+    std::vector<F> initial, coefficients;
+
+    std::vector<F> terms(std::size_t n) const {
+        std::vector<F> a(n, F(0));
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i < initial.size()) a[i] = initial[i];
+            else
+                for (std::size_t j = 0; j < coefficients.size(); ++j) a[i] += coefficients[j] * a[i - j - 1];
+        }
+        return a;
+    }
+
+    bool operator==(const GapRecurrence&) const = default;
+};
+
+template <class F>
 struct OrderedNumericModel {
     using Scalar = F;
     OrderMode mode = OrderMode::Adjacent;
     F empty_value = F(0);
     LinearWordModel<F> automaton;
+    F singleton = F(0);
+    std::array<GapRecurrence<F>, 3> gaps;
 
     std::size_t dimension() const {
-        return automaton.dimension();
+        if (mode != OrderMode::Endpoints) return automaton.dimension();
+        return gaps[0].initial.size() + gaps[1].initial.size() + gaps[2].initial.size();
     }
 
     std::size_t nonzeros() const {
-        return automaton.nonzeros();
+        if (mode != OrderMode::Endpoints) return automaton.nonzeros();
+        return 2 * dimension();
     }
 
     F evaluate(const NumericWord& word) const {
         if (word.empty()) return empty_value;
         if (mode == OrderMode::Adjacent) return automaton.evaluate(detail::order_word(word));
+        if (mode == OrderMode::Endpoints) {
+            std::array terms{gaps[0].terms(word.size()), gaps[1].terms(word.size()), gaps[2].terms(word.size())};
+            F answer = empty_value + F(Integer(word.size())) * singleton;
+            for (std::size_t j = 0; j < word.size(); ++j)
+                for (std::size_t i = 0; i < j; ++i) {
+                    int c = word[i] < word[j] ? 0 : word[i] == word[j] ? 1
+                                                                       : 2;
+                    answer += terms[c][j - i - 1];
+                }
+            return answer;
+        }
         auto values = word;
         std::sort(values.begin(), values.end());
         values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -179,6 +212,41 @@ F order_contribution(OrderedSession<F>& s, const NumericWord& word) {
         else answer += value;
     }
     return answer;
+}
+
+// If a selected subsequence contributes by length and endpoint relation, then all
+// selections between a fixed pair are a binomial transform of that length sequence.
+template <class F>
+OrderedNumericModel<F> endpoint_candidate(OrderedSession<F>& s, std::size_t horizon) {
+    OrderedNumericModel<F> model;
+    model.mode = OrderMode::Endpoints;
+    model.empty_value = s.query({});
+    model.singleton = s.query({s.problem.minimum}) - model.empty_value;
+    for (int c = 0; c < 3; ++c) {
+        if ((s.permutation_input && c == 1) || (c != 1 && s.problem.minimum == s.problem.maximum)) continue;
+        std::vector<F> own, pair, choose{F(1)};
+        for (std::size_t n = 2; n <= horizon; ++n) {
+            NumericWord a(n, s.problem.minimum);
+            if (s.permutation_input) {
+                for (std::size_t i = 0; i < n; ++i) a[i] = static_cast<long long>(i + 1);
+                if (c == 2) std::swap(a.front(), a.back());
+            } else if (c != 1) {
+                (c == 0 ? a.back() : a.front()) = s.problem.maximum;
+            }
+            own.push_back(order_contribution(s, a));
+            F value(0);
+            for (std::size_t j = 0; j < own.size(); ++j) value += choose[j] * own[j];
+            pair.push_back(value);
+            choose.push_back(F(0));
+            for (std::size_t j = choose.size() - 1; j > 0; --j) choose[j] += choose[j - 1];
+        }
+        auto coef = berlekamp_massey(pair);
+        if (coef.size() * 2 >= pair.size() || coef.size() > s.budget.options.max_recurrence_order)
+            throw Limit("insufficient observations for the endpoint recurrence");
+        pair.resize(coef.size());
+        model.gaps[c] = {std::move(pair), std::move(coef)};
+    }
+    return model;
 }
 
 template <class F, class Eval>
@@ -360,6 +428,30 @@ LearnResult<OrderedNumericModel<F>> learn(const OrderedNumericProblem<F>& p, con
                 reason = e.what();
             }
         }
+        // A second fit can reveal a longer recurrence after an earlier candidate fails.
+        const auto last = p.max_length && *p.max_length >= (std::size_t(1) << 29)
+                              ? 0
+                              : std::min<std::size_t>(horizon, 10);
+        for (std::size_t depth = 5; depth <= last; depth += depth + 2 <= last ? 2 : 1) {
+            try {
+                auto model = detail::endpoint_candidate(session, depth);
+                auto report = detail::validate_ordered(session, [&](const NumericWord& w) { return model.evaluate(w); });
+                result.validation = report;
+                if (report.passed) {
+                    result.status = report.complete_domain ? Status::Certified : Status::Validated;
+                    result.model = std::move(model);
+                    result.message = "learned endpoint comparison recurrences";
+                    budget.stats.states = result.model->dimension();
+                    budget.stats.nonzeros = result.model->nonzeros();
+                    detail::finish(result, budget);
+                    return result;
+                }
+                if (report.counterexample) result.counterexamples.push_back(*report.counterexample);
+                reason = "endpoint comparison failed validation";
+            } catch (const detail::Limit&) {
+                budget.check();
+            }
+        }
         throw detail::Limit(reason);
     } catch (const detail::Limit& e) {
         result.status = Status::NotFound;
@@ -412,14 +504,32 @@ inline LearnResult<OrderedNumericModel<Integer>> learn(const OrderedNumericProbl
     detail::Budget budget(remaining);
     try {
         budget.check();
-        auto converted = detail::integral_realization<Rational, Integer>(rational.model->automaton, budget, detail::to_integer);
-        if (!converted.model) throw detail::Limit("ordered model has no integral realization within the observed basis");
-        auto empty = detail::to_integer(rational.model->empty_value);
-        if (!empty) throw std::logic_error("integer oracle returned a nonintegral empty value");
-        result.model = OrderedNumericModel<Integer>{rational.model->mode, *empty, std::move(*converted.model)};
+        OrderedNumericModel<Integer> model;
+        model.mode = rational.model->mode;
+        model.empty_value = *detail::to_integer(rational.model->empty_value);
+        if (model.mode == OrderMode::Endpoints) {
+            model.singleton = *detail::to_integer(rational.model->singleton);
+            for (std::size_t c = 0; c < model.gaps.size(); ++c) {
+                auto convert = [](const auto& a) {
+                    std::vector<Integer> out;
+                    for (const auto& x : a) {
+                        auto value = detail::to_integer(x);
+                        if (!value) throw detail::Limit("endpoint recurrence has a nonintegral coefficient");
+                        out.push_back(std::move(*value));
+                    }
+                    return out;
+                };
+                model.gaps[c] = {convert(rational.model->gaps[c].initial), convert(rational.model->gaps[c].coefficients)};
+            }
+        } else {
+            auto converted = detail::integral_realization<Rational, Integer>(rational.model->automaton, budget, detail::to_integer);
+            if (!converted.model) throw detail::Limit("ordered model has no integral realization within the observed basis");
+            model.automaton = std::move(*converted.model);
+        }
+        result.model = std::move(model);
         result.statistics.states = result.model->dimension();
         result.statistics.nonzeros = result.model->nonzeros();
-        result.message += "; exact integer realization of the learned comparison automaton";
+        result.message += "; exact integer realization";
     } catch (const detail::Limit& e) {
         result.status = Status::NotFound;
         result.message = e.what();

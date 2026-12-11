@@ -4,7 +4,7 @@
 
 namespace naive2dp::detail {
 
-inline std::string word_runtime(bool literal, bool extras = true) {
+inline std::string word_runtime(bool literal, bool repeats, bool ranges) {
     std::string code = R"cpp(
 template <class A, class B>
 CONSTEXPR V dot(const A& a, const B& b) {
@@ -61,8 +61,10 @@ struct WordModel {
         return alphabet.find(c);
     }
 
+)cpp";
+    if (ranges) code += R"cpp(
     Matrix<V> matrix(char c) const {
-        // 指定した記号の遷移を、累乗や区間積で使う行列に戻す
+        // 指定した記号の遷移を区間積に使う行列に戻す
         Matrix<V> a(D, D);
         auto k = symbol(c);
         for (auto e = offsets[k]; e < offsets[k + 1]; ++e) {
@@ -72,6 +74,8 @@ struct WordModel {
         return a;
     }
 
+)cpp";
+    code += R"cpp(
     CONSTEXPR V evaluate(std::string_view word) const {
         // 空文字列に対応する状態から計算を始める
         auto dp = initial;
@@ -89,22 +93,33 @@ struct WordModel {
         return dot(dp, final);
     }
 
+)cpp";
+    if (repeats) code += R"cpp(
     V repeat(std::string_view word, std::uint64_t count) const {
-        // 一つのブロックの遷移を作り、二分累乗で指定回数だけ適用する
+        // 零でない遷移を使って一つのブロックの積を作る
+        if (!count) return dot(initial, final);
         auto a = Matrix<V>::identity(D);
         for (char c : word) {
-            a *= matrix(c);
-        }
-        std::vector<V> dp(initial.begin(), initial.end());
-        for (; count; count >>= 1, a *= a) {
-            if (count & 1) {
-                dp = apply_vector(dp, a);
+            Matrix<V> next(D, D);
+            auto k = symbol(c);
+            for (auto e = offsets[k]; e < offsets[k + 1]; ++e) {
+                const auto& [i, j, value] = edges[e];
+                for (std::size_t p = 0; p < D; ++p) next(p, j) += a(p, i) * value;
             }
+            a = std::move(next);
+        }
+        // 一つのブロックの積を二分累乗する
+        std::vector<V> dp(initial.begin(), initial.end());
+        while (count) {
+            if (count & 1) dp = apply_vector(dp, a);
+            count >>= 1;
+            if (count) a *= a;
         }
         return dot(dp, final);
     }
-};
-
+)cpp";
+    code += "};\n";
+    if (ranges) code += R"cpp(
 using Product = std::optional<Matrix<V>>;
 Product matrix_product(const Product& a, const Product& b) {
     if(!a)return b;
@@ -146,16 +161,15 @@ class RangeProduct {
     V evaluate(std::size_t l,std::size_t r)const {
         return dot(apply_vector(model.initial,product(l,r)),model.final);
     }
+
+    V evaluate() const {
+        // 全体の答えには根に保持した積を使う
+        auto a = tree.all_prod();
+        return a ? dot(apply_vector(model.initial, *a), model.final) : dot(model.initial, model.final);
+    }
 };
 
 )cpp";
-    if (!extras) {
-        auto first = code.find("    Matrix<V> matrix(");
-        auto last = code.find("    CONSTEXPR V evaluate(", first);
-        code.erase(first, last - first);
-        code.erase(code.find("    V repeat("));
-        code += "};\n";
-    }
     for (std::size_t pos = 0; (pos = code.find("CONSTEXPR ", pos)) != std::string::npos;) {
         code.replace(pos, 10, literal ? "constexpr " : "");
     }
