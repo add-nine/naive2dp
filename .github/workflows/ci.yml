@@ -1,0 +1,58 @@
+name: Verification
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CXX: g++-14
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare compiler and Python environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-14 libboost-dev python3-venv
+          python3 -m venv build/cli-env
+          build/cli-env/bin/python -m pip install 'clang-format>=21,<24'
+          echo "$PWD/build/cli-env/bin" >> "$GITHUB_PATH"
+      - name: Check the toolchain and the starter project
+        run: |
+          cmake -S . -B build -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_BUILD_TYPE=Release
+          ./n2dp doctor
+          cmake --build build
+          test "$(printf '4\nAABB\n' | build/naive)" = 4
+          cmake --install build --prefix "$PWD/build/install"
+          mkdir build/first
+          cd build/first
+          ../install/bin/n2dp init
+          cmp problem.cpp ../../problem.cpp
+          ../install/bin/n2dp sync
+          mkdir samples
+          printf '4\nAABB\n' > samples/01.in
+          printf '4\n' > samples/01.out
+          ../install/bin/n2dp test
+          ../install/bin/n2dp learn
+          "$CXX" -std=c++23 -O2 -I../../third_party/ac-library solver.cpp -o solver
+          ./solver < samples/01.in > actual.out
+          diff -u samples/01.out actual.out
+      - name: Generate and run both example solvers
+        run: |
+          for example in knapsack range-updates; do
+            cp -R "examples/$example" "build/$example"
+            (
+              cd "build/$example"
+              ../../n2dp test
+              ../../n2dp learn
+              ../../n2dp stress
+              "$CXX" -std=c++23 -O2 -I../../third_party/ac-library solver.cpp -o solver
+              ./solver < samples/01.in > actual.out
+              diff -u samples/01.out actual.out
+            )
+          done
