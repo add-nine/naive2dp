@@ -46,11 +46,16 @@ def save(path, data):
 
 
 def cache_settings():
-    cache = ROOT / "build/CMakeCache.txt"
-    if not cache.exists():
-        return {}
+    override = os.environ.get("N2DP_TOOLCHAIN")
+    if override:
+        cache = Path(override)
+    else:
+        paths = ("toolchain.txt", "build/toolchain.txt", "build/CMakeCache.txt")
+        cache = next((ROOT / path for path in paths if (ROOT / path).is_file()), None)
+        if cache is None:
+            return {}
     return {
-        line.split(":")[0]: line.split("=", 1)[1]
+        line.partition("=")[0].partition(":")[0]: line.partition("=")[2]
         for line in cache.read_text().splitlines()
         if "=" in line and not line.startswith(("#", "//"))
     }
@@ -81,8 +86,11 @@ def compile_flags(compiler):
         "-I" + str(ROOT / "include"),
         "-I" + str(ROOT / "third_party/ac-library"),
     ]
-    boost = cache_settings().get("Boost_DIR")
-    if boost:
+    cache = cache_settings()
+    if includes := cache.get("NAIVE2DP_BOOST_INCLUDE_DIRS"):
+        flags.extend("-I" + path for path in includes.split(";") if path)
+    elif boost := cache.get("Boost_DIR"):
+        # Existing builds may only have CMakeCache.txt.
         flags.append("-I" + str(Path(boost).parents[2] / "include"))
     return flags
 

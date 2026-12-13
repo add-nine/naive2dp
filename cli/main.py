@@ -80,12 +80,14 @@ def arguments():
         ],
     )
     input_group = p.add_mutually_exclusive_group()
-    input_group.add_argument("--schema", type=Path, help="legacy YAML or JSON contract")
-    input_group.add_argument("--spec", type=Path, help="external n2dp declaration")
+    input_group.add_argument("--schema", type=Path, help="YAML または JSON で書いた入力仕様")
+    input_group.add_argument("--spec", type=Path, help="外部ファイルに書いた入力宣言")
     p.add_argument("--no-progress", action="store_true", help="進捗を非表示にする")
     p.add_argument("--no-profile", action="store_true", help="愚直解の範囲を自動調整しない")
     p.add_argument("--format", choices=["json", "yaml"], default="json")
-    p.add_argument("--source", type=Path, default=Path("problem.cpp"))
+    p.add_argument(
+        "--source", type=Path, default=Path("problem.cpp"), help="愚直解のソース（既定は problem.cpp）"
+    )
     p.add_argument("--samples", type=Path)
     p.add_argument("--budget", type=duration, default=60.0)
     p.add_argument(
@@ -113,6 +115,8 @@ def read_json(path):
 
 
 def version():
+    if not (ROOT / ".git").exists():
+        return None
     result = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "HEAD"], check=False, capture_output=True, text=True
     )
@@ -121,6 +125,8 @@ def version():
 
 def generator_revision():
     revision = version()
+    if revision is None:
+        return None, False
     dirty = subprocess.run(
         [
             "git",
@@ -204,6 +210,13 @@ def init(args):
     atomic(args.source, source)
     atomic(header_path, header)
     return {"created": [str(args.source), str(header_path)], "schema": str(args.schema)}
+
+
+def read_source(args, schema, meta):
+    source = strip_header(args.source.read_text())
+    if meta["kind"] != "yaml" and schema.function != "step":
+        source += '\nstatic_assert(std::is_same_v<decltype(naive(std::declval<const Input&>())), Answer>, "check @output against naive return type");\n'
+    return source
 
 
 def samples(schema, directory):
@@ -480,9 +493,7 @@ class Session:
         if schema.input_bytes(small=True) > args.memory:
             raise Failure("ProductionTooLarge", "restrict oracle.small to fit generated inputs in memory")
         args.oracle_limit = args.oracle_limit or schema.oracle.get("per_case_timeout_ms", 200) / 1000
-        source = strip_header(args.source.read_text())
-        if meta["kind"] != "yaml" and schema.function != "step":
-            source += '\nstatic_assert(std::is_same_v<decltype(naive(std::declval<const Input&>())), Answer>, "check @output against naive return type");\n'
+        source = read_source(args, schema, meta)
         if schema.function == "step":
             self.report["assistance_level"] = "O2"
         tests = (
@@ -733,8 +744,14 @@ def dispatch(args):
         }
     if args.command == "init":
         return init(args)
-    if args.command == "sync":
+    if args.command in ("sync", "naive"):
         schema, meta = synchronize(args)
+        if args.command == "naive":
+            source = read_source(args, schema, meta)
+            binary = build(oracle_source(schema, source, manual=True), "manual")
+            require(meta["input_sha256"] == project_hash(args), "input changed during compilation")
+            binary.replace("naive")
+            return {"executable": "naive", **meta}
         return {"header": str(args.source.with_name("input.hpp")), "output": schema.output, **meta}
     if args.command == "schema":
         schema, _, _ = load(args)

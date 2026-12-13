@@ -2,53 +2,78 @@
 
 **小さい入力を解く C++ の愚直解から DP を推定し、提出用の `solver.cpp` を生成します。** 入力の形式と制約、答えの型を宣言すれば、状態や遷移を指定せずに試せます。生成したプログラムは提出先で学習しません。
 
-[インストール](docs/getting-started.md) ・ [入力の書き方](docs/input.md) ・ [適用例](docs/capabilities.md) ・ [コマンド一覧](cli/README.md) ・ [C++ API](docs/cpp-api.md)
+[導入と使い方](docs/getting-started.md) ・ [入力の書き方](docs/input.md) ・ [適用例](docs/capabilities.md) ・ [コマンド一覧](cli/README.md)
 
-## ナップサックを試す
+## まず動かす
 
-Python 3.11 以上、GCC 15、Boost、clang-format 23、CMake 3.20 以上を使う例です。macOS と Linux に対応しています。
+Python 3.11 以上、GCC 15、Boost、clang-format 23、CMake 3.20 以上を使う例です。macOS と Linux を対象にしています。
 
 ```sh
 git clone --recurse-submodules https://github.com/add-nine/naive2dp.git
 cd naive2dp
 cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-15
 ./n2dp doctor
-cp -R examples/knapsack build/first
-cd build/first
-../../n2dp test
-../../n2dp learn
+./n2dp naive
+printf '4\nAABB\n' | ./naive
+./n2dp learn
 ```
 
-[この例の problem.cpp](examples/knapsack/problem.cpp) では全ての部分集合を列挙します。`test` はサンプルの答えが 12 になるかを確認します。`learn` は重さごとに最大価値を求める方法を推定し、検証に通ると `build/first/solver.cpp` に保存します。
+同梱の [problem.cpp](problem.cpp) は、文字列から順番に `A` と `B` を選ぶ方法を二重ループで数えます。`AABB` に対する答えは `4` です。`learn` は小さい入力で愚直解を実行し、推定した規則が検査を通過すると、実行したディレクトリに `solver.cpp` を保存します。
+
+```sh
+g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o solver
+printf '4\nAABB\n' | ./solver
+```
 
 ## 自分の問題で使う
 
-空の作業ディレクトリで `n2dp init` を実行し、作成された `problem.cpp` を編集します。例えばナップサックの入力宣言は次のようになります。
+リポジトリのルートで試すなら `problem.cpp` を直接編集します。問題ごとに作業場所を分けるには、空のディレクトリで `n2dp init` を実行します。
+
+```sh
+mkdir -p build/first
+cd build/first
+../../n2dp init
+```
+
+`problem.cpp` で入力の形式と制約、出力の型、愚直解を指定します。たとえば、次のように書きます。
 
 ```cpp
 /* n2dp
-N W
-items[N]: (w v:int64)
-1 <= N <= 100
-1 <= W,w <= 10^5
-0 <= v <= 10^9
-@output int64
+N
+S: string[N]
+
+1 <= N <= 200000
+S in "AB"
+@output mod 1000000007
 */
+#include "input.hpp"
+
+Answer naive(const Input& x) {
+    long long ans = 0;
+    for (int i = 0; i < x.N; ++i)
+        for (int j = i + 1; j < x.N; ++j)
+            if (x.S[i] == 'A' && x.S[j] == 'B') ++ans;
+    return ans % 1000000007;
+}
 ```
 
-続けて `#include "input.hpp"` と `Answer naive(const Input& x)` を書きます。`input.hpp` は自動生成されます。学習範囲は実行時間を測って選びます。配列長などに実装上の制限があれば [`@small` で制限](docs/input.md#小入力の範囲と失敗時の確認)できます。
+`input.hpp` は入力宣言から自動生成されます。状態や遷移、`main`、入出力処理を書く必要はありません。学習範囲は実行時間を測って選びます。愚直解に固定長の配列などがあれば [`@small` で範囲を指定](docs/input.md#小入力の範囲と失敗時の確認)できます。
+
+以下は `build/first` で使うコマンドです。
 
 | 目的 | コマンド |
 |---|---|
-| 愚直解を `samples/*.in` と対応する `.out` で検査する | `n2dp test` |
-| 学習して提出コードを生成する | `n2dp learn` |
-| 再帰呼び出しの情報も使う | `n2dp learn --analyze` |
-| 別の入力で追加検査する | `n2dp stress` |
-| 採用した実行方法や反例を確認する | `n2dp explain` |
+| エディタ用の `input.hpp` を更新する | `../../n2dp sync` |
+| 手動で入力を試す `./naive` を作る | `../../n2dp naive` |
+| 愚直解を `samples/*.in` と対応する `.out` で検査する | `../../n2dp test` |
+| 学習して提出コードを生成する | `../../n2dp learn` |
+| 再帰呼び出しも解析する | `../../n2dp learn --analyze` |
+| 別の入力で追加検査する | `../../n2dp stress` |
+| 採用した実行方法や反例を確認する | `../../n2dp explain` |
 
 ## どんな問題を扱えるか
 
-文字列、部分集合、順列、区間更新、木、数列などが対象です。例えば [区間更新の例](examples/range-updates/problem.cpp) では、要素を直接更新する関数から、AC Library の遅延セグメント木を使う提出コードを生成できます。[学習のしくみ](docs/algorithms.md)も参照してください。
+文字列、部分集合、順列、区間更新、木、数列などが対象です。[ナップサックの例](examples/knapsack/problem.cpp)では、部分集合の全探索から重さごとに最大価値を求める DP を推定します。[区間更新の例](examples/range-updates/problem.cpp) では、要素を直接更新する関数から、AC Library の遅延セグメント木を使う提出コードを生成できます。[学習のしくみ](docs/algorithms.md)も参照してください。
 
 ## 提出前の確認
 

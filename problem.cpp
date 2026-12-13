@@ -1,19 +1,17 @@
-#include <bits/stdc++.h>
-#include <naive2dp/naive2dp.hpp>
+/* n2dp
+N
+S: string[N]
 
-using namespace std;
-namespace dp = naive2dp;
+1 <= N <= 200000
+S in "AB"
+@output mod 1000000007
+*/
+#include "input.hpp"
 
-using F = dp::ModInt<1000000007>;
-
-F naive(string_view s) {
-    F ans(0);
-    for (size_t i = 0; i < s.size(); ++i)
-        for (size_t j = i + 1; j < s.size(); ++j)
-            if (s[i] == 'A' && s[j] == 'B') ans += F(1);
-    return ans;
-}
-
-int main() {
-    return dp::run(naive, dp::sized(dp::word("AB", 1, 200000)));
+Answer naive(const Input& x) {
+    long long ans = 0;
+    for (int i = 0; i < x.N; ++i)
+        for (int j = i + 1; j < x.N; ++j)
+            if (x.S[i] == 'A' && x.S[j] == 'B') ++ans;
+    return ans % 1000000007;
 }

@@ -1,4 +1,4 @@
-"""Lower validated models or call the original C++ synthesis portfolio."""
+"""Generate C++ from inferred models and run the native scalar learners."""
 
 import json
 import os
@@ -46,7 +46,7 @@ def provenance(source, identity):
 """
 
 
-def step_source(schema, source, exact):
+def step_source(schema, source, exact, *, manual=False):
     require(schema.kind == "real", "step expects a real output contract")
     scalar = (
         "#include <boost/multiprecision/cpp_int.hpp>\nusing Scalar = boost::multiprecision::cpp_rational;"
@@ -63,18 +63,19 @@ def step_source(schema, source, exact):
             (HERE / "expectation.hpp").read_text(),
             source,
             body.replace("// CERTIFICATE", certificate),
-            MAIN if exact else solver_main(schema),
+            MAIN if exact and not manual else solver_main(schema),
         ]
     )
 
 
-def oracle_source(schema, source):
+def oracle_source(schema, source, *, manual=False):
     if schema.function == "step":
-        return step_source(schema, source, True)
-    return schema.header() + source + "\n" + MAIN.replace("solve(x)", schema.function + "(x)")
+        return step_source(schema, source, True, manual=manual)
+    main = solver_main(schema) if manual else MAIN
+    return schema.header() + source + "\n" + main.replace("solve(x)", schema.function + "(x)")
 
 
-def legacy_adapter(schema, source, args):
+def scalar_adapter(schema, source, args):
     if (
         schema.labels
         or schema.domain.cases
@@ -216,7 +217,7 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             report["evidence"]["proof_scope"].append("control normalization on all decision words only")
         return formatted(schema.header() + model.cpp(plan) + solver_main(schema)), model, seen
 
-    adapter = legacy_adapter(schema, source, args)
+    adapter = scalar_adapter(schema, source, args)
     if adapter is None:
         raise Failure("GrammarExhausted", "no model consistent with the observations and contract")
     learner = compile_unit(adapter, "learner")
@@ -231,7 +232,7 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
                 raise Failure("ProductionTooLarge", "selected scalar learner exceeds production limits")
             report["plan"] = {"schedule": "scalar", **plan}
             log("plan", **report["plan"])
-    report.update(model={"topology": "legacy", "diagnostics": diagnostic.splitlines()})
+    report.update(model={"topology": "scalar", "diagnostics": diagnostic.splitlines()})
     log("adapter", result=diagnostic.splitlines()[-1] if diagnostic else "validated")
     observed = set()
     n = next(iter(schema.lengths))

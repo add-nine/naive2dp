@@ -7,6 +7,7 @@ from pathlib import Path
 COMMANDS = {
     "init": "problem.cpp の雛形を作る",
     "sync": "入力宣言から input.hpp を更新する",
+    "naive": "愚直解をコンパイルして ./naive を作る",
     "test": "愚直解を samples/ の入出力例と照合する",
     "learn": "規則を推定し、検証を通過した solver.cpp を保存する",
     "stress": "solver.cpp と愚直解を追加の入力で比較する",
@@ -120,6 +121,8 @@ def result(args, r):
         print(f"{r['formatter']}  /  {r['platform']}  /  AC Library・Boost 確認済み")
     elif command == "sync":
         print(f"{r['header']} を更新しました。出力型は {r['output']['type']} です。")
+    elif command == "naive":
+        print("愚直解をコンパイルしました。./naive に入力を渡してください。")
     elif command == "test":
         t = r["tests"]
         if not t["samples"]:

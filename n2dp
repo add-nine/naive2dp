@@ -4,6 +4,8 @@ import sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
+if not (root / "cli" / "main.py").is_file():
+    root = root.parent / "share" / "naive2dp"
 python = root / "build" / "cli-env" / "bin" / "python"
 if sys.prefix == sys.base_prefix and python.is_file():
     os.execv(python, [str(python), __file__, *sys.argv[1:]])

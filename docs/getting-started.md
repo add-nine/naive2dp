@@ -2,9 +2,9 @@
 
 ## 準備
 
-[naive2dp のビルド環境](cpp-api.md#必要な環境)に加えて、Python 3.11 以降が必要です。macOS と Linux の x86-64、AArch64 を対象にしています。macOS では `sandbox-exec`、Linux では seccomp を使用します。コンパイラには GCC の C++23 環境を推奨します。
+Python 3.11 以降が必要です。macOS と Linux の x86-64、AArch64 を対象にしています。macOS では `sandbox-exec`、Linux では seccomp を使用します。コンパイラには `<bits/stdc++.h>` と C++23 の `std::println` が使える GCC を推奨します。
 
-GCC 15、Boost のヘッダ、clang-format 23、Git、CMake 3.20 以上を用意します。コンパイラ名が異なる場合は `g++-15` を置き換えてください。コンパイラとフォーマッタは環境変数 `CXX` と `CLANG_FORMAT`、`build/CMakeCache.txt`、PATH の順に探します。
+GCC 15、Boost のヘッダ、clang-format 23、Git、CMake 3.20 以上を用意します。コンパイラ名が異なる場合は `g++-15` を置き換えてください。コンパイラとフォーマッタは環境変数 `CXX` と `CLANG_FORMAT`、CMake で設定した値、PATH の順に探します。
 
 ```sh
 git clone --recurse-submodules https://github.com/add-nine/naive2dp.git
@@ -24,17 +24,41 @@ build/cli-env/bin/python -m pip install PyYAML z3-solver
 
 他の仮想環境を有効化していないとき、`n2dp` はこの環境を自動で使います。
 
-## 最初の一問
+## 同梱の愚直解で動作を確認する
 
-新しい問題では、**編集するのは `problem.cpp` だけ**です。空のフォルダで始めます。
+リポジトリのルートには [problem.cpp](../problem.cpp) が用意されています。入力は文字数 N と長さ N の文字列 S です。`A` を選び、その後ろから `B` を選ぶ方法を数えます。
 
 ```sh
-mkdir -p build/first
-cd build/first
+./n2dp naive
+printf '4\nAABB\n' | ./naive
+./n2dp learn
+./n2dp explain
+```
+
+`./naive` を実行してサンプルを貼り付けることもできます。上の入力なら `4` と表示されます。ファイルを編集したら、再度 `./n2dp naive` を実行してビルドし直します。手動で実行する愚直解には学習時の制限がかからないので、小さな入力を使ってください。
+
+## 任意のディレクトリから使う
+
+インストールすると、リポジトリまでの相対パスを指定せずに `n2dp` を実行できます。
+
+```sh
+cmake --install build --prefix "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+インストール先には CLI と学習に必要なヘッダ、雛形、説明書が入ります。コンパイラ、Boost、clang-format は設定した環境のものを利用します。Python の追加パッケージが必要な場合は、そのパッケージが入った仮想環境を有効にしてください。
+
+## 最初の一問
+
+ここではナップサックを例に、**`problem.cpp` だけ**を編集して試します。リポジトリのルートから、新しい作業ディレクトリを用意します。
+
+```sh
+mkdir -p build/knapsack-demo
+cd build/knapsack-demo
 ../../n2dp init
 ```
 
-例えば重さの合計が W 以下になる品物の選び方のうち、価値の合計の最大値を求めます。入力宣言には本番の制約をそのまま書きます。学習用の大きさは自動で決まります。`problem.cpp` を次の内容にしてください。
+`init` は同梱の文字列の例と同じ雛形を作ります。既存のファイルは上書きしません。ここでは重さの合計が W 以下になる品物の選び方のうち、価値の合計の最大値を求めます。入力宣言には本番の制約をそのまま書きます。学習用の大きさは自動で決まります。`problem.cpp` を次の内容にしてください。
 
 ```cpp
 /* n2dp
@@ -69,8 +93,20 @@ printf '12\n' > samples/01.out
 ../../n2dp stress --seed 76543 --cases 100
 ```
 
-`sync` はエディタの補完用に `input.hpp` を作ります。`test`、`learn`、`stress` でも自動で同期します。`test` でサンプルと愚直解を照合し、`learn` が成功すると提出用の **`solver.cpp`** ができます。`input.hpp` は提出に不要です。サンプルを置かなければ、`test` は同じ入力への応答が安定しているかだけを調べます。
+`sync` はエディタの補完用に `input.hpp` を作ります。`naive`、`test`、`learn`、`stress` でも自動で同期します。`test` でサンプルと愚直解を照合し、`learn` が成功すると提出用の **`solver.cpp`** ができます。`input.hpp` は提出に不要です。サンプルを置かなければ、`test` は同じ入力への応答が安定しているかだけを調べます。
 
 `explain --json` の `plan.schedule` が `capacity` なら、重さごとに最大価値を保持します。上の例で W の上限を `10^9`、w を `10^5`、v を `1000` に変更すると、価値ごとに最小重量を保持する `value` が候補になります。
+
+## ソース名を指定する
+
+`problem.cpp` 以外を使うときは、同じ `--source` を各コマンドに付けます。例えば空の作業ディレクトリで次のように実行します。
+
+```sh
+n2dp init --source a.cpp
+n2dp sync --source a.cpp
+n2dp learn --source a.cpp
+```
+
+`--source abc123/e.cpp` のようにパスも指定できます。`input.hpp` はソースと同じ場所に、`solver.cpp` と検証記録はコマンドを実行した場所に作られます。複数の問題を試すときは、問題ごとに作業ディレクトリを分けると結果を残せます。
 
 次は [入力宣言の早見表](input.md) と [検証結果の読み方](../cli/README.md#結果の読み方) を参照してください。
