@@ -1,0 +1,53 @@
+Answer solve(const Input& x) {
+    int n = x.@SIZE;
+    vector<vector<int>> g(n);
+    for (auto [a,b] : x.@FIELD) {
+        a -= @BASE;
+        b -= @BASE;
+        g[a].push_back(b);
+        g[b].push_back(a);
+    }
+
+    // 根から順に並べ、逆順に処理して子の表を先に完成させる。
+    vector<int> parent(n,-1), order{0};
+    for (int i=0;i<n;++i) {
+        int v = order[i];
+        for (int u:g[v]) if(u!=parent[v]) {
+            parent[u]=v;
+            order.push_back(u);
+        }
+    }
+    // 上位ビットは自身の色、下位ビットは処理済みの隣接頂点の色の集約値。
+    // 親の色が分かったときに、その頂点の寄与を確定する。
+    constexpr int score[] = {@RULE};
+    constexpr long long mod = @MOD;
+    using Table = vector<array<long long,4>>;
+    vector<Table> dp(n);
+    for(int i=n-1;i>=0;--i) {
+        int v=order[i];
+        Table cur{{1,0,1,0}};
+        for(int u:g[v]) if(u!=parent[v]) {
+            // 子の部分木を一つ加える。添字は確定した寄与の合計。
+            Table next(cur.size()+dp[u].size());
+            for(int a=0;a<ssize(cur);++a) for(int p=0;p<4;++p) {
+                if(!cur[a][p]) continue;
+                for(int b=0;b<ssize(dp[u]);++b) for(int q=0;q<4;++q) {
+                    if(!dp[u][b][q]) continue;
+                    int k = a + b + score[q @OP (p >> 1)];
+                    auto& dest = next[k][p @OP (q >> 1)];
+                    dest = (dest + cur[a][p]*dp[u][b][q]) % mod;
+                }
+            }
+            cur.swap(next);
+            Table().swap(dp[u]);
+        }
+        dp[v]=move(cur);
+    }
+    // 根の寄与を足して、合計ごとの個数を取り出す。
+    Answer result(n+1);
+    for (int k=0;k<n;++k) for (int p=0;p<4;++p) {
+        auto& y = result[k + score[p]];
+        y = (y + dp[0][k][p]) % mod;
+    }
+    return result;
+}

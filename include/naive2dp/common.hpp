@@ -56,6 +56,7 @@ struct Options {
     bool compare_dfa = true;
     bool record_queries = true;
     std::string oracle_source{detail::default_oracle_source};
+    std::size_t auto_oracle_max_length = std::numeric_limits<std::size_t>::max();
 };
 
 struct QueryRecord {

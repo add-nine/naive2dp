@@ -1,0 +1,75 @@
+// 循環が残る小さなグラフでは、終了点に到達できる方策を作り、費用を改善する。
+if (resolved != states.size()) {
+    const size_t n = states.size();
+    if (n > 64) throw domain_error("UnsupportedCycle");
+    vector<int> policy(n,-1);
+    vector<bool> reaches(n);
+    for (size_t i=0;i<n;++i) {
+        reaches[i]=choices[i].empty();
+        for (const auto& action:choices[i])
+            if (!action.cost) throw domain_error("UnsupportedCycle");
+    }
+    for (size_t pass=0;pass<n;++pass) {
+        bool changed=false;
+        for (size_t i=0;i<n;++i) if (!reaches[i]) {
+            for (size_t a=0;a<choices[i].size() && !reaches[i];++a) {
+                for (auto [w,j]:choices[i][a].outcomes) if (reaches[j]) {
+                    policy[i]=int(a);
+                    reaches[i]=changed=true;
+                    break;
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    if (!reaches[0]) throw domain_error("NonTerminating");
+    if (find(reaches.begin(),reaches.end(),false)!=reaches.end())
+        throw domain_error("UnsupportedCycle");
+    for (int pass=0;;++pass) {
+        if (pass>=512) throw domain_error("UnsupportedCycle");
+        // 固定した方策の期待費用を連立一次方程式で解く。
+        vector a(n,vector<Scalar>(n+1));
+        for (size_t i=0;i<n;++i) {
+            if (policy[i]<0) {a[i][i]=1;continue;}
+            const auto& action=choices[i][policy[i]];
+            for (auto [w,j]:action.outcomes) {
+                a[i][i]+=w;
+                a[i][j]-=w;
+                a[i][n]+=Scalar(action.cost)*w;
+            }
+        }
+        for (size_t j=0;j<n;++j) {
+            size_t pivot=j;
+            for (size_t i=j+1;i<n;++i)
+                if (abs(a[i][j])>abs(a[pivot][j])) pivot=i;
+            swap(a[pivot],a[j]);
+            Scalar m=a[j][j];
+            if (!m) throw domain_error("UnsupportedCycle");
+            for(size_t k=j;k<=n;++k) a[j][k]/=m;
+            for(size_t i=0;i<n;++i) if(i!=j) {
+                Scalar t=a[i][j];
+                for(size_t k=j;k<=n;++k) a[i][k]-=t*a[j][k];
+            }
+        }
+        bool improved=false;
+        for (size_t i=0;i<n;++i) {
+            values[i]=a[i][n];
+            Scalar best=a[i][n];
+            const int old=policy[i];
+            for (size_t j=0;j<choices[i].size();++j) if(int(j)!=old) {
+                const auto& action=choices[i][j];
+                Scalar cost=0,total=0;
+                for(auto [w,k]:action.outcomes) {
+                    cost+=(a[k][n]+action.cost)*w;
+                    total+=w;
+                }
+                if (cost/total<best) {
+                    best=cost/total;
+                    policy[i]=int(j);
+                    improved=true;
+                }
+            }
+        }
+        if (!improved) break;
+    }
+}

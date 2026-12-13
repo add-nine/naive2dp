@@ -85,3 +85,8 @@ install(EXPORT naive2dpTargets NAMESPACE naive2dp:: DESTINATION lib/cmake/naive2
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/naive2dpConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/naive2dpConfigVersion.cmake DESTINATION lib/cmake/naive2dp)
 install(FILES LICENSE README.md THIRD_PARTY_NOTICES.md DESTINATION share/doc/naive2dp)
+install(FILES
+  docs/getting-started.md docs/input.md docs/capabilities.md
+  docs/algorithms.md docs/limitations.md docs/cpp-api.md
+  DESTINATION share/doc/naive2dp/docs)
+install(FILES cli/README.md cli/contest.md DESTINATION share/doc/naive2dp/cli)

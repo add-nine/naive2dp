@@ -1,0 +1,50 @@
+Answer solve(const Input& x) {
+    // 辞書の単語をトライに登録する。
+    constexpr string_view alphabet = @ALPHABET;
+    int id[128]{};
+    for (int i=0;i<int(alphabet.size());++i)id[int(alphabet[i])]=i;
+    vector<array<int, @SIGMA>> go(1);
+    vector<int> depth(1), out(1);
+    auto add = [&](const string& word) {
+        int v = 0;
+        for (size_t i = 0; i < word.size(); ++i) {
+            int c = id[int(@LETTER)];
+            if (!go[v][c]) {
+                go[v][c] = go.size();
+                go.emplace_back();
+                depth.push_back(depth[v] + 1);
+                out.push_back(0);
+            }
+            v = go[v][c];
+            @MARK
+        }
+        @TERMINAL
+    };
+    @WORDS
+    // 失敗リンクを幅優先で計算し、接尾辞の一致を伝える。
+    vector<int> fail(go.size());
+    queue<int> q;
+    for (int u : go[0]) if (u) q.push(u);
+    while (!q.empty()) {
+        int v = q.front();
+        q.pop();
+        int f = fail[v];
+        @LINK
+        for (int c = 0; c < @SIGMA; ++c) {
+            int& u = go[v][c];
+            if (!u) u = go[f][c];
+            else {
+                fail[u] = go[f][c];
+                q.push(u);
+            }
+        }
+    }
+    int n = x.@TEXT.size();
+    vector<int> dp(n+1,n+1);
+    dp[0] = 0;
+    for (int i = 1, v = 0; i <= n; ++i) {
+        v = go[v][id[int(x.@TEXT[@READ])]];
+        @STEP
+    }
+    return dp[n] > n ? -1 : dp[n];
+}

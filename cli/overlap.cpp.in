@@ -1,0 +1,53 @@
+#include <atcoder/string>
+
+Answer solve(const Input& x) {
+    const int n = x.@FIELD.size();
+    @RESULT
+    if (!n) return result;
+
+    string text;
+    vector<int> start, width;
+    @PREPARE
+    vector<int> id(text.size(), -1);
+    for (int i = 0; i < n; ++i) id[start[i]] = i;
+
+    // 辞書順に並んだ要素と、隣り合う要素の共通接頭辞長を求める。
+    auto sa = atcoder::suffix_array(text);
+    auto lcp = atcoder::lcp_array(text, sa);
+    vector<int> order, height;
+    int h = INT_MAX;
+    for (int j = 0; j < ssize(sa); ++j) {
+        if (j) h = min(h, lcp[j - 1]);
+        int i = id[sa[j]];
+        if (i < 0) continue;
+        if (!order.empty()) height.push_back(min({h, width[i], width[order.back()]}));
+        order.push_back(i);
+        h = INT_MAX;
+    }
+
+    // 自分自身の寄与と、異なる二要素の寄与をそれぞれ加える。
+    auto diagonal = [](long long h) -> long long { return @DIAGONAL; };
+    auto weight = [](long long h) -> long long { return @PAIR; };
+    for (int i = 0; i < n; ++i) @ADD diagonal(width[i]);
+
+    // 二要素の間の最小値が共通接頭辞長になる。同じ最小値を持つ区間をまとめる。
+    auto scan = [&](int step) {
+        long long sum = 0;
+        vector<pair<int,int>> st;
+        for (int j = step == 1 ? 1 : n - 2; 0 <= j && j < n; j += step) {
+            int i = order[j], len = height[min(j, j - step)], count = 1;
+            while (!st.empty() && st.back().first >= len) {
+                auto [prev, size] = st.back();
+                st.pop_back();
+                sum -= weight(prev) * size;
+                count += size;
+            }
+            st.emplace_back(len, count);
+            sum += weight(len) * count;
+            @ADD sum;
+        }
+    };
+    scan(1);
+    @RIGHT
+    return result;
+}

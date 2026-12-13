@@ -1,0 +1,13 @@
+// 固定入力の状態グラフと厳密な値を独立検査器へ渡す。
+for (size_t i = 0; i < states.size(); ++i) {
+    cerr << "state " << i << ' ';
+    if (values[i]) cerr << *values[i];
+    else cerr << "inf";
+    cerr << '\n';
+    for (const auto& action : choices[i]) {
+        cerr << "action " << action.cost;
+        for (const auto& [w, j] : action.outcomes)
+            cerr << ' ' << w << ' ' << j;
+        cerr << '\n';
+    }
+}

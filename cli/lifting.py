@@ -1,0 +1,360 @@
+"""Small-domain state lifts. Every proposal is checked against the aggregate oracle."""
+
+import random
+from dataclasses import asdict, dataclass, replace
+from itertools import pairwise, product
+
+from choices import challenges, columns, ref
+from history import matches_observations
+from identify import identify
+from indexed import Column, Plan
+from residual import Control, Unobservable, Unsupported, discover
+
+
+@dataclass(frozen=True)
+class Boundary:
+    field: str
+    height: str
+    rows: tuple[str, ...]
+    machine: Control
+    discovery: dict
+
+    def describe(self):
+        return {
+            "topology": "grid",
+            "learner": "boundary",
+            "finite_states": len(self.machine.edges),
+            **asdict(self),
+        }
+
+    def plans(self, schema):
+        n = schema.fields[self.height]["max"]
+        size = len(self.rows)
+        cells = size * len(self.machine.edges)
+        yield Plan(
+            "row-automaton",
+            "O(H W alphabet^W)",
+            n * size * len(self.rows[0]),
+            cells,
+            8 * cells + size * (32 + len(self.rows[0])),
+        )
+
+    def evaluate(self, x):
+        return int(self.machine.predict(tuple(self.rows.index(r) for r in x[self.field])) is not None)
+
+    def cpp(self, plan):
+        import json
+
+        rows = ", ".join(json.dumps(row) for row in self.rows)
+        table = ", ".join(
+            "{" + ", ".join(str(e[0]) if e else "-1" for e in line) + "}" for line in self.machine.edges
+        )
+        accept = ", ".join(str(int(v is not None)) for v in self.machine.final)
+        return f"""Answer solve(const Input& x){{
+            // 一行を処理した後に必要な境界の情報だけを残す。
+            constexpr string_view rows[]={{{rows}}};
+            constexpr int to[][{len(self.rows)}]={{{table}}};
+            constexpr bool accept[]={{{accept}}};
+            int state=0;
+            for(const auto& row:x.{self.field}){{
+                auto id=find(begin(rows),end(rows),row)-begin(rows);
+                state=to[state][id];
+                if(state<0)return false;
+            }}
+            return accept[state];
+        }}"""
+
+
+@dataclass(frozen=True)
+class LocalEdits:
+    field: str
+    height: str
+    width: str
+    symbol: str
+    allowed: int
+    cost: int
+
+    def describe(self):
+        return {"topology": "grid", "operator": "local-edits", **asdict(self)}
+
+    def evaluate(self, x):
+        # Keep whole rows in the reference semantics. The compiled sweep uses
+        # the last W+1 cells instead and updates one cell at a time.
+        w = x[self.width]
+        dp = {}
+        for row in x[self.field]:
+            bits = int("".join(str(int(c == self.symbol)) for c in row), 2)
+            nxt = {}
+            for v in range(1 << w):
+                price = (bits ^ v).bit_count() * self.cost
+                if not dp:
+                    nxt[v] = price
+                    continue
+                for u, value in dp.items():
+                    if all(self.allowed >> ((u >> i & 3) * 4 + (v >> i & 3)) & 1 for i in range(w - 1)):
+                        nxt[v] = min(nxt.get(v, value + price), value + price)
+            if not nxt:
+                return -1
+            dp = nxt
+        return min(dp.values())
+
+    def plans(self, schema):
+        h, w = (schema.fields[k]["max"] for k in (self.height, self.width))
+        if w > 22 or h * w * self.cost >= 2**30 or not min(h, w):
+            return
+        size = 2 << w
+        yield Plan("cell-frontier", "O(H W 2^W)", 2 * size * h * w, 2 * size, 8 * size, "int32")
+
+    def cpp(self, plan):
+        symbol = repr(self.symbol) if self.symbol != "'" else r"'\''"
+        return f"""Answer solve(const Input& x){{
+            const int w=x.{self.width}, states=2<<w,inf=1<<30;
+            constexpr unsigned allowed={self.allowed};
+            vector<int> dp(states,inf),next(states);
+            dp[0]=0;
+            // 直前の w+1 マスを保持し、右下のマスを決めた時点で局所条件を調べる。
+            for(int i=0;i<x.{self.height};++i)for(int j=0;j<w;++j){{
+                fill(next.begin(),next.end(),inf);
+                for(int s=0;s<states;++s)if(dp[s]!=inf)for(int b=0;b<2;++b){{
+                    int pattern=(s>>(w-1))*4+(s&1)*2+b;
+                    if(i && j && !(allowed>>pattern&1))continue;
+                    int t=(s*2+b)&(states-1);
+                    int cost=(b!=(x.{self.field}[i][j]=={symbol}))*{self.cost};
+                    next[t]=min(next[t],dp[s]+cost);
+                }}
+                dp.swap(next);
+            }}
+            int best=*min_element(dp.begin(),dp.end());
+            return best==inf?-1:best;
+        }}"""
+
+
+def infer_local_edits(schema, oracle, seed, log):
+    if schema.kind not in ("int", "int64") or len(schema.fields) != 3 or schema.domain.constraints:
+        return []
+    for field, s in schema.fields.items():
+        if s["type"] != "array" or s["element"]["type"] != "string":
+            continue
+        h, w = s["length"], s["element"]["length"]
+        chars = s["element"]["alphabet"]
+        if h == w or len(set(chars)) != 2 or len(chars) != 2 or s["element"].get("offset"):
+            continue
+        if any(
+            not (1 <= schema.small_bounds(k)[0] <= 2 < schema.small_bounds(k)[1] <= 6)
+            or schema.fields[k]["min"] < 1
+            for k in (h, w)
+        ):
+            continue
+        scores = [oracle.ask({field: [a + b, c + d], h: 2, w: 2}) for a, b, c, d in product(chars, repeat=4)]
+        if 0 not in scores or min(scores) < 0 or not max(scores):
+            continue
+        allowed = sum(1 << i for i, v in enumerate(scores) if not v)
+        model = LocalEdits(field, h, w, chars[1], allowed, min(v for v in scores if v))
+        rng = random.Random(seed ^ 0x573)
+        return identify(
+            schema, oracle, [model], (schema.draw(rng, i, size=3 + i % 4) for i in range(12)), log
+        )
+    return []
+
+
+def grids(schema):
+    if schema.kind != "bool" or len(schema.fields) != 3:
+        return
+    for field, s in schema.fields.items():
+        if s["type"] != "array" or s["element"]["type"] != "string":
+            continue
+        h, w = s["length"], s["element"]["length"]
+        width = schema.fields[w]["max"]
+        chars = s["element"]["alphabet"]
+        if schema.fields[w]["min"] == width and 0 < width <= 8 and 1 < len(chars) ** width <= 8 and h != w:
+            yield field, h, w, tuple("".join(r) for r in product(dict.fromkeys(chars), repeat=width))
+
+
+def infer_boundary(schema, oracle, samples, seed, log):
+    for field, h, w, rows in grids(schema):
+        lo, hi = schema.small_bounds(h)
+        if lo > 1 or hi < 3:
+            continue
+
+        def query(word, field=field, h=h, w=w, rows=rows, lo=lo, hi=hi):
+            if not word and lo:
+                return None
+            if len(word) > hi:
+                raise Unobservable("grid height")
+            obj = {field: [rows[i] for i in word], h: len(word), w: len(rows[0])}
+            return 0 if oracle.ask(obj) else None
+
+        def check(machine, ask, rows=rows, field=field):
+            for obj, y in samples:
+                word = tuple(rows.index(r) for r in obj[field])
+                if (machine.predict(word) is not None) != bool(y):
+                    return word
+            return None
+
+        try:
+            m, info = discover(query, tuple(challenges(len(rows), hi, seed)), check, arity=len(rows))
+            model = Boundary(field, h, rows, m, info)
+            if matches_observations(schema, model, oracle):
+                return [model]
+        except Unsupported as e:
+            log("boundary", reason=str(e))
+    return []
+
+
+def compare(a, b):
+    return 1 + (a > b) - (a < b)
+
+
+@dataclass(frozen=True)
+class PairSummary:
+    key: Column
+    length: str
+    update: str
+    mask: int
+
+    def describe(self):
+        return {
+            "topology": "scan",
+            "learner": "pair-summary",
+            "relations": "3*cmp(new,left)+cmp(new,right)",
+            **asdict(self),
+        }
+
+    def plans(self, schema):
+        n = schema.fields[self.length]["max"]
+        d = self.key.maximum - self.key.minimum + 1
+        if d < 2**15 and n < 2**31:
+            yield Plan("paired-register", "O(N D²)", n * d * d * 3, 2 * d * d, 8 * d * d)
+
+    def evaluate(self, x):
+        dp = {}
+        for v in x[self.key.array]:
+            nxt = dp.copy()
+            nxt[v, v] = max(nxt.get((v, v), 0), 1)
+            for (a, b), length in dp.items():
+                if (self.mask >> (compare(v, a) * 3 + compare(v, b))) & 1:
+                    t = (min(a, v), max(b, v)) if self.update == "extrema" else (b, v)
+                    nxt[t] = max(nxt.get(t, 0), length + 1)
+            dp = nxt
+        return max(dp.values(), default=0)
+
+    def cpp(self, plan):
+        target = "min(a,v)*d+max(b,v)" if self.update == "extrema" else "b*d+v"
+        return f"""Answer solve(const Input& x){{
+            // 値を二つ保持し、新しい値との比較結果から選べるかを判定する。
+            constexpr int d={self.key.maximum - self.key.minimum + 1},guard={self.mask};
+            vector<int> dp(d*d);
+            auto cmp=[](int v,int a){{return 1+(v>a)-(v<a);}};
+            for(auto raw:x.{self.key.array}){{
+                int v=raw-({self.key.minimum}LL);
+                auto next=dp;
+                next[v*d+v]=max(next[v*d+v],1);
+                for(int a=0;a<d;++a)for(int b=0;b<d;++b){{
+                    int value=dp[a*d+b];
+                    if(!value||!(guard>>(cmp(v,a)*3+cmp(v,b))&1))continue;
+                    auto& t=next[{target}];t=max(t,value+1);
+                }}
+                dp.swap(next);
+            }}
+            return *max_element(dp.begin(),dp.end());
+        }}"""
+
+
+def infer_pairs(schema, oracle):
+    cols = columns(schema)
+    if len(cols) != 1 or cols[0].attr or len(schema.fields) != 2 or schema.kind not in ("int", "int64"):
+        return []
+    key = cols[0]
+    n = next(iter(schema.lengths))
+    lo, hi = schema.small_bounds(ref(key))
+    if schema.small_bounds(n)[0] > 1 or schema.small_bounds(n)[1] < 3 or hi - lo < 2 or hi - lo > 128:
+        return []
+    vals = range(lo, lo + 3)
+    if any(oracle.ask({n: 1, key.array: [v]}) != 1 for v in vals):
+        return []
+    # Three ranks realize every order type of a pair and an incoming value.
+    # Only learn guards for prefixes that are themselves fully selectable.
+    traces = []
+    for k in (2, 3):
+        for xs in product(vals, repeat=k):
+            y = oracle.ask({n: k, key.array: list(xs)})
+            if not 1 <= y <= k:
+                return []
+            if k == 2 or oracle.ask({n: 2, key.array: list(xs[:2])}) == 2:
+                traces.append((xs[0], xs[-2], xs[-1], y == k))
+    for update in ("extrema", "shift"):
+        table = {}
+        for a, b, v, allowed in traces:
+            if update == "extrema":
+                a, b = sorted((a, b))
+            kind = 3 * compare(v, a) + compare(v, b)
+            if table.setdefault(kind, allowed) != allowed:
+                break
+        else:
+            model = PairSummary(key, n, update, sum(1 << k for k, v in table.items() if v))
+            if matches_observations(schema, model, oracle):
+                return [model]
+    return []
+
+
+@dataclass(frozen=True)
+class Preprocess:
+    base: object
+    ops: tuple[str, ...]
+
+    def describe(self):
+        return {"topology": "compose", "preprocessing": self.ops, "body": self.base.describe()}
+
+    def evaluate(self, obj):
+        xs = obj[self.base.field]
+        for op in self.ops:
+            if op == "sort":
+                xs = sorted(xs)
+            elif op == "reverse":
+                xs = xs[::-1]
+            else:
+                xs = [0] + [abs(b - a) for a, b in pairwise(xs)]
+        return self.base.evaluate({**obj, self.base.field: xs})
+
+    def plans(self, schema):
+        n = schema.fields[self.base.length]["max"]
+        k = schema.fields[self.base.field]["element"]
+        if "delta" in self.ops and (
+            k["min"] < 0 or k["max"] > 2**31 - 1 or self.base.topology == "path" and k["min"] > 0
+        ):
+            return
+        steps = sum(n * n.bit_length() if op == "sort" else n for op in self.ops)
+        for plan in self.base.plans(schema):
+            yield replace(
+                plan,
+                operations=plan.operations + steps,
+                peak_bytes=plan.peak_bytes + 8 * n,
+                live_cells=plan.live_cells + n,
+                symbolic_operations=plan.symbolic_operations + " + O(N log(N+1))",
+            )
+
+    def cpp(self, plan):
+        prologue = (
+            "auto a=x." + self.base.field + ";\n// 入力を変換してから同じ区間・経路の更新を適用する。\n"
+        )
+        for op in self.ops:
+            prologue += {
+                "sort": "sort(a.begin(),a.end());",
+                "reverse": "reverse(a.begin(),a.end());",
+                "delta": "for(int j=int(a.size())-1;j>0;--j)a[j]=abs(a[j]-a[j-1]);a[0]=0;",
+            }[op]
+        return self.base.cpp(plan).replace("const auto& a=x." + self.base.field + ";", prologue)
+
+
+def transforms(schema, models):
+    from folds import SequenceFold
+
+    for m in models:
+        if not isinstance(m, SequenceFold) or m.window not in (0, 1, 2) or m.fee:
+            continue
+        if schema.small_bounds(m.length)[1] > 16:
+            continue
+        for ops in (("sort",), ("reverse",), ("delta",), ("sort", "delta")):
+            candidate = Preprocess(m, ops)
+            if any(candidate.plans(schema)):
+                yield candidate

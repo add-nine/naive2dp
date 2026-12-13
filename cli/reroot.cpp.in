@@ -1,0 +1,50 @@
+Answer solve(const Input& x) {
+    const int n = x.@N;
+    vector<vector<int>> g(n);
+    for (auto [u, v] : x.@EDGES) {
+        u -= @BASE;
+        v -= @BASE;
+        g[u].push_back(v);
+        g[v].push_back(u);
+    }
+
+    @RULE
+
+    // 各頂点から親へ送る値を、葉から順に確定する。
+    vector<int> parent(n, -1), order{0};
+    for (int v = 0; v < n; ++v) {
+        int i = order[v];
+        for (int j : g[i]) if (j != parent[i]) {
+            parent[j] = i;
+            order.push_back(j);
+        }
+    }
+    vector<State> up(n), down(n);
+    for (int i = n - 1; i > 0; --i) {
+        int v = order[i];
+        State all{};
+        for (int u : g[v]) if (u != parent[v]) all = join(all, down[u]);
+        down[v] = send(all, int(g[v].size()) - 1);
+    }
+
+    // 左右の累積を使って、送り先の枝を取り除いた値を求める。
+    long long ans = 0;
+    vector<State> pref;
+    for (int v : order) {
+        const int d = g[v].size();
+        pref.resize(d + 1);
+        auto incoming = [&](int i) {
+            const int u = g[v][i];
+            return u == parent[v] ? up[v] : down[u];
+        };
+        for (int i = 0; i < d; ++i) pref[i + 1] = join(pref[i], incoming(i));
+        @READ
+        State suffix{};
+        for (int i = d - 1; i >= 0; --i) {
+            const int u = g[v][i];
+            if (u != parent[v]) up[u] = send(join(pref[i], suffix), d - 1);
+            suffix = join(incoming(i), suffix);
+        }
+    }
+    return ans;
+}

@@ -1,0 +1,54 @@
+Answer solve(const Input& x) {
+    const int n=x.@SIZE@;
+    vector<vector<pair<int,long long>>> g(n);
+    for (const auto& row : x.@FIELD@) {
+        int a=@A@-@BASE@, b=@B@-@BASE@;
+        long long w=@EDGE@;
+        g[a].emplace_back(b,w);
+        g[b].emplace_back(a,w);
+    }
+
+    // 距離が 1 増えたときの変化量と、現在の値を一緒に持つ。
+    using Wide = __int128_t;
+    struct State { Wide value, slope; };
+    auto local = [&](int v) -> State { return {@BIAS@, @SLOPE@}; };
+    auto shift = [](State a, long long w) -> State { return {a.value+w*a.slope, a.slope}; };
+    auto merge = [](State a,State b) -> State { @MERGE@ };
+
+    vector<int> order{0}, parent(n,-1);
+    for(int i=0;i<n;++i) {
+        int v=order[i];
+        for(auto [u,w]:g[v]) if (u!=parent[v]) {
+            parent[u]=v;
+            order.push_back(u);
+        }
+    }
+
+    // 子から親への寄与を求める。
+    vector<State> down(n), up(n);
+    for(int i=n-1;i>=0;--i) {
+        int v=order[i];
+        down[v]=local(v);
+        for(auto [u,w]:g[v]) if(u!=parent[v]) down[v]=merge(down[v],shift(down[u],w));
+    }
+
+    // 左右の累積値で子を一つずつ除外し、親側からの寄与を渡す。
+    vector<Wide> values(n);
+    vector<State> prefix;
+    for(int v:order) {
+        prefix.clear();
+        State rest=up[v];
+        for(auto [u,w]:g[v]) if(u!=parent[v]) {
+            prefix.push_back(rest);
+            rest=merge(rest,shift(down[u],w));
+        }
+        values[v]=(@READ@).value;
+        State right=local(v);
+        for(auto [u,w]:g[v]|views::reverse) if(u!=parent[v]) {
+            up[u]=shift(merge(prefix.back(),right),w);
+            prefix.pop_back();
+            right=merge(right,shift(down[u],w));
+        }
+    }
+    @RESULT@
+}

@@ -4,6 +4,7 @@
 #include "codegen/history.hpp"
 #include "detail/replay.hpp"
 #include "detail/segment_search.hpp"
+#include "execution.hpp"
 #include "input.hpp"
 #include "monotone.hpp"
 #include "naive.hpp"
@@ -74,7 +75,7 @@ class SharedObservations {
     struct Candidate {
         std::string cpp, name;
         std::function<std::string(const Input&)> predict;
-        long double operations, cells;
+        ExecutionPlan plan;
         std::size_t checked;
         bool certified;
     };
@@ -93,11 +94,17 @@ class SharedObservations {
 
     template <class M, class Evaluate>
     void offer(const LearnResult<M>& r, std::string cpp, Evaluate predict, long double operations, long double cells) {
+        ExecutionPlan plan{Schedule::Scan, value_algebra<F>(), std::max(1.0L, operations), -1, std::max(1.0L, cells), sizeof(F)};
+        offer(r, std::move(cpp), std::move(predict), plan);
+    }
+
+    template <class M, class Evaluate>
+    void offer(const LearnResult<M>& r, std::string cpp, Evaluate predict, ExecutionPlan plan) {
         if (std::any_of(candidates.begin(), candidates.end(), [&](const auto& c) { return c.cpp == cpp; })) return;
         budget.retain(cpp.size() + sizeof(Candidate));
         candidates.push_back({std::move(cpp), r.message,
                               [f = std::move(predict)](const Input& x) { return comparable_answer(f(x)); },
-                              std::max(1.0L, operations), std::max(1.0L, cells), history.size(), r.status == Status::Certified});
+                              plan, history.size(), r.status == Status::Certified});
     }
 
     template <class Draw>
@@ -116,7 +123,7 @@ class SharedObservations {
         std::vector<double> times(candidates.size());
         for (std::size_t i = 0; candidates.size() > 1 && i < 96; ++i) {
             budget.check();
-            auto n = cheap_extensions && i % 3 == 0 ? std::min(maximum, horizon + 4) : horizon;
+            auto n = cheap_extensions && i % 3 == 0 ? std::min({maximum, horizon + 4, budget.options.auto_oracle_max_length}) : horizon;
             auto x = draw(n, i, rng);
             auto predictions = std::vector<std::string>();
             for (std::size_t j = 0; j < candidates.size(); ++j) {
@@ -134,11 +141,21 @@ class SharedObservations {
                 }
         }
         if (candidates.empty()) return false;
-        auto rank = [&](std::size_t i) { return std::tuple{!candidates[i].certified, candidates[i].operations, candidates[i].cells, times[i], candidates[i].cpp.size()}; };
+        for (auto& c : candidates)
+            if (c.plan.steps < 0) c.plan.steps = maximum;
+        auto rank = [&](std::size_t i) {
+            const auto& c = candidates[i];
+            return std::tuple{!c.certified, c.plan.total_operations(), c.plan.storage_bytes(), times[i], c.cpp.size()};
+        };
         std::size_t best = 0;
         for (std::size_t i = 1; i < candidates.size(); ++i)
             if (rank(i) < rank(best)) best = i;
-        if (std::getenv("NAIVE2DP_EXPLAIN")) std::cerr << "採用: " << candidates[best].name << '\n';
+        if (std::getenv("NAIVE2DP_EXPLAIN")) {
+            const auto& p = candidates[best].plan;
+            std::cerr << "n2dp-plan {\"operations\":" << p.total_operations() << ",\"live_cells\":" << p.live_cells
+                      << ",\"peak_bytes\":" << p.storage_bytes() << ",\"variable_width\":" << (p.variable_width() ? "true" : "false") << "}\n";
+            std::cerr << "採用: " << candidates[best].name << '\n';
+        }
         std::cout << candidates[best].cpp;
         return true;
     }
@@ -154,6 +171,7 @@ class SharedObservations {
         auto found = cache.find(key);
         if (found != cache.end()) return found->second;
         Input input(key);
+        if (input.size() > budget.options.auto_oracle_max_length) throw Limit("oracle length exceeds small domain");
         auto start = budget.elapsed();
         F answer;
         try {
@@ -260,24 +278,9 @@ bool try_problem(P& p, Probe& probe, Sample sample, const Input& spec, std::stri
         r.statistics.oracle_calls = probe.budget.stats.oracle_calls;
         r.statistics.elapsed_seconds = probe.budget.elapsed();
         explain_result(r);
-        long double cost = std::max(r.statistics.nonzeros, r.statistics.states);
-        long double states = std::max<std::size_t>(1, r.statistics.states);
-        long double cells = cost + states;
-        if constexpr (requires { p.permutation_input; }) {
-            cost *= std::bit_width(spec.maximum);
-            cells += spec.maximum * states;
-        }
-        if constexpr (requires { p.execution; }) {
-            if (p.execution == WordExecution::Range || p.execution == WordExecution::Repeat) {
-                cost = states * states * states;
-                cells += states * states;
-                if (p.execution == WordExecution::Range) {
-                    cost *= std::bit_width(spec.maximum);
-                    cells += 2.0L * std::exp2(std::bit_width(spec.maximum - (spec.maximum != 0))) * states * states;
-                }
-            }
-        }
-        probe.offer(r, emit_cpp(r, p), [model = *r.model](const auto& x) { return model.evaluate(x); }, cost, cells);
+        auto plan = plan_execution(p, spec, r);
+        auto cpp = emit_cpp(r, p);
+        probe.offer(r, std::move(cpp), [model = std::move(*r.model)](const auto& x) { return model.evaluate(x); }, plan);
         return true;
     }
     if (reason.empty() || !r.counterexamples.empty()) reason = r.message;
@@ -287,7 +290,7 @@ bool try_problem(P& p, Probe& probe, Sample sample, const Input& spec, std::stri
 
 template <class Probe, class Sample>
 void profile(Probe& probe, Sample sample, std::size_t minimum, std::size_t maximum, std::size_t cap) {
-    auto last = std::min(maximum, cap);
+    auto last = std::min({maximum, cap, probe.budget.options.auto_oracle_max_length});
     if (minimum > last) throw Limit("有効な小入力が学習範囲にありません");
     std::mt19937_64 rng(probe.budget.options.seed);
     // Reserve most of the budget for real observations. Probe growing, structured inputs first.

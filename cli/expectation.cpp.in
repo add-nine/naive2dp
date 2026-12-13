@@ -1,0 +1,74 @@
+Answer solve(const Input& in) {
+    // 到達する状態に番号を振り、正の重みを持つ枝だけをたどる。
+    map<State, size_t> id;
+    vector<State> states;
+    auto index = [&](const State& s) {
+        auto [it, fresh] = id.emplace(s, states.size());
+        if (fresh) states.push_back(s);
+        return it->second;
+    };
+    index(initial(in));
+    vector<vector<Action<size_t>>> choices;
+    for (size_t i = 0; i < states.size(); ++i) {
+        auto actions = step(in, states[i]);
+        choices.emplace_back();
+        for (const auto& action : actions) {
+            if (action.cost < 0) throw domain_error("NegativeCost");
+            Action<size_t> row{action.cost, {}};
+            for (const auto& [weight, target] : action.outcomes) {
+                if (weight < 0) throw domain_error("NegativeWeight");
+                if (weight) row.outcomes.emplace_back(weight, index(target));
+            }
+            if (row.outcomes.empty()) throw domain_error("EmptyDistribution");
+            choices[i].push_back(move(row));
+        }
+    }
+
+    // 自己ループを除いたグラフの終端から、依存する状態を順に処理する。
+    vector<vector<size_t>> parents(states.size());
+    vector<size_t> pending(states.size());
+    queue<size_t> ready;
+    for (size_t i = 0; i < states.size(); ++i) {
+        for (const auto& action : choices[i]) {
+            for (const auto& [weight, j] : action.outcomes) {
+                if (j != i) {
+                    parents[j].push_back(i);
+                    ++pending[i];
+                }
+            }
+        }
+        if (!pending[i]) ready.push(i);
+    }
+    vector<optional<Scalar>> values(states.size());
+    size_t resolved = 0;
+    while (!ready.empty()) {
+        auto i = ready.front();
+        ready.pop();
+        ++resolved;
+        if (choices[i].empty()) values[i] = 0;
+        for (const auto& action : choices[i]) {
+            // 分岐の期待値を先に計算し、次に行動間の最小値を取る。
+            Scalar total = 0, exit = 0, future = 0;
+            bool finite = true;
+            for (auto [w, j] : action.outcomes) {
+                total += w;
+                if (i == j) continue;
+                exit += w;
+                if (!values[j]) {
+                    finite = false;
+                    break;
+                }
+                future += w * *values[j];
+            }
+            if (!finite || exit == 0) continue;
+            Scalar candidate = (total * action.cost + future) / exit;
+            if (!values[i] || candidate < *values[i]) values[i] = candidate;
+        }
+        for (size_t j : parents[i])
+            if (!--pending[j]) ready.push(j);
+    }
+    // CYCLIC
+    if (!values[0]) throw domain_error("NonTerminating");
+    // CERTIFICATE
+    return static_cast<long double>(*values[0]);
+}

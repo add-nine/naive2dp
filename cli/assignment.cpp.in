@@ -1,0 +1,80 @@
+Answer solve(const Input& x) {
+    const int n = x.@SIZE;
+    struct Edge {
+        int to;
+        long long value;
+    };
+    vector<vector<Edge>> g(n);
+    for (const auto& e : x.@ARRAY) {
+        // 一つの頂点の値から、隣り合う頂点の値が決まる。
+        if (e.@LEFT < 1 || e.@LEFT > n || e.@RIGHT < 1 || e.@RIGHT > n) return Answer(n, @EMPTY);
+        int a = e.@LEFT - 1, b = e.@RIGHT - 1;
+        long long c = e.@VALUE;
+        g[a].push_back({b, c});
+        g[b].push_back({a, @REVERSE});
+    }
+
+    // 連結成分ごとに、矛盾や値の重複がない割り当てだけを列挙する。
+    struct Option {
+        int mask;
+        vector<pair<int, int>> labels;
+    };
+    vector<vector<Option>> groups;
+    vector<bool> done(n);
+    for (int root = 0; root < n; ++root) {
+        if (done[root]) continue;
+        vector<Option> choices;
+        for (int start = 1; start <= n; ++start) {
+            vector<int> label(n);
+            label[root] = start;
+            Option choice{1 << (start - 1), {{root, start}}};
+            bool ok = true;
+            for (size_t i = 0; ok && i < choice.labels.size(); ++i) {
+                auto [u, y] = choice.labels[i];
+                for (auto [v, c] : g[u]) {
+                    long long z = @NEXT;
+                    if (z < 1 || z > n || (label[v] ? label[v] != z : (choice.mask >> (z - 1)) & 1)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!label[v]) {
+                        label[v] = z;
+                        choice.mask |= 1 << (z - 1);
+                        choice.labels.emplace_back(v, z);
+                    }
+                }
+            }
+            if (ok) choices.push_back(move(choice));
+        }
+        if (choices.empty()) return Answer(n, @EMPTY);
+        for (auto [u, y] : choices.front().labels) done[u] = true;
+        groups.push_back(move(choices));
+    }
+    ranges::sort(groups, {}, [](const auto& a) { return a.size(); });
+
+    // 使用済みの値の個数から、処理済みの成分数も一意に決まる。
+    // 最後まで延長できる遷移について、各頂点が取り得る値を記録する。
+    vector<signed char> dp(1 << n, -1);
+    vector<unsigned> support(n);
+    auto dfs = [&](auto&& self, size_t i, int mask) -> bool {
+        if (i == groups.size()) return true;
+        if (dp[mask] != -1) return dp[mask];
+        bool ok = false;
+        for (const auto& choice : groups[i]) {
+            if ((mask & choice.mask) || !self(self, i + 1, mask | choice.mask)) continue;
+            ok = true;
+            for (auto [v, y] : choice.labels) support[v] |= 1u << (y - 1);
+        }
+        dp[mask] = ok;
+        return ok;
+    };
+    if (!dfs(dfs, 0, 0)) return Answer(n, @EMPTY);
+
+    // 愚直解への問い合わせで推定した式で候補集合を集計する。
+    Answer answer;
+    for (unsigned mask : support) {
+        @FEATURES
+        answer.push_back(@FORMULA);
+    }
+    return answer;
+}
