@@ -52,6 +52,10 @@ ExecutionPlan plan_execution(const P& problem, const Spec& spec, const LearnResu
     long double d = std::max<std::size_t>(1, result.statistics.states);
     long double z = std::max<long double>(d, result.statistics.nonzeros);
     ExecutionPlan plan{Schedule::Scan, value_algebra<F>(), z, static_cast<long double>(spec.maximum), z + d, sizeof(F)};
+    if constexpr (requires { result.model->transitions.front().data; problem.execution; }) {
+        // A scan reads one symbol matrix per step. All matrices stay resident.
+        plan.operations_per_step = std::min(z, d * d);
+    }
     if constexpr (requires { problem.permutation_input; }) {
         plan.schedule = Schedule::OrderedScan;
         plan.operations_per_step *= std::bit_width(spec.maximum);

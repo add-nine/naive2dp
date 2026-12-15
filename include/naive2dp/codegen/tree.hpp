@@ -43,7 +43,7 @@ std::string emit_cpp(const LearnResult<TreeModel<F>>& r, const TreeProblem<F>& p
         }
         body << "default:throw std::invalid_argument(\"unknown label\");}\n";
     }
-    body << "return v;}\n// 学習した結合テンソルで、親側の状態に子部分木を結合する\n"
+    body << "return v;}\n// 結合テンソルで、親側の状態に子部分木を結合する\n"
          << cx
          << "State join(const State& a,const State& b){const auto& C=embedded_values();State "
             "c{};\n";

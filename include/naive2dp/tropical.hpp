@@ -441,7 +441,7 @@ struct TropicalNumericModel {
                     }
                 }
                 if (!found) {
-                    throw std::invalid_argument("weight outside learned domain");
+                    throw std::invalid_argument("weight outside the specified domain");
                 }
             }
             state = detail::tropical_apply(state, a);

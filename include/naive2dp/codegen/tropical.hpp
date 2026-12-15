@@ -46,7 +46,7 @@ inline void tropical_vector(std::ostream& out, const std::vector<MaxPlus>& v,
 inline void tropical_finish(std::ostream& out, const std::vector<MaxPlus>& final, bool minimize,
                             EmbeddedScalars<Integer>& pool) {
     out << "\n// 終端重みを加えて、到達可能な候補から答えを選ぶ\n";
-    if (minimize) out << "// 最小化では学習時に反転した重みの符号を最後に戻す\n";
+    if (minimize) out << "// 最小化では最大化に変換したときの符号を元に戻す\n";
     out << "const std::array<T," << final.size() << "> final=";
     tropical_vector(out, final, pool);
     out << ";T answer;for(std::size_t "

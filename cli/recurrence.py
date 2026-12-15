@@ -232,7 +232,7 @@ class Triangle:
             auto get=[](const vector<Mint>& row,long long j){{
                 return 0<=j && j<ssize(row) ? row[j] : Mint(0);
             }};
-            // 小さい行から順に、学習した漸化式で各列を埋める。
+            // 小さい行から順に、復元した漸化式で各列を埋める。
             for(int i={len(self.initial) + 1};i<=n;++i){{
                 {prepare}
                 for(int j=1;j<=i;++j)cur[j]={weighted_sum(terms, self.mod)};

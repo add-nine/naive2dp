@@ -554,7 +554,7 @@ template <class F>
 LearnResult<TreeModel<F>> learn(const TreeProblem<F>& p, const Options& options = {}) {
     static_assert(
         is_field<F>,
-        "Tree learning requires field arithmetic; integer oracles are promoted by the umbrella API");
+        "Tree inference requires field arithmetic; integer oracles are promoted by the umbrella API");
     LearnResult<TreeModel<F>> result;
     detail::Budget budget(options);
     try {

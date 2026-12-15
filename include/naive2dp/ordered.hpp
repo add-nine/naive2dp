@@ -359,7 +359,7 @@ LearnResult<OrderedNumericModel<F>> learn(const OrderedNumericProblem<F>& p, con
         auto numeric = detail::order_numeric_problem(p);
         detail::OrderedSession<F> session(numeric, budget, p.permutation_input);
         auto horizon = std::min(p.oracle_max_length, p.max_length.value_or(p.oracle_max_length));
-        if (!horizon) throw detail::Limit("ordered learning requires an oracle for nonempty inputs");
+        if (!horizon) throw detail::Limit("order analysis requires an oracle for nonempty inputs");
         auto empty = session.query({});
         std::string reason;
         for (auto mode : {OrderMode::Adjacent, OrderMode::Subsequence}) {
@@ -386,8 +386,8 @@ LearnResult<OrderedNumericModel<F>> learn(const OrderedNumericProblem<F>& p, con
                     if (report.passed) {
                         result.status = report.complete_domain ? Status::Certified : Status::Validated;
                         result.model = std::move(model);
-                        result.message = mode == OrderMode::Adjacent ? "learned transitions on adjacent comparisons"
-                                                                     : "learned subsequence comparison transitions with range aggregation";
+                        result.message = mode == OrderMode::Adjacent ? "derived transitions on adjacent comparisons"
+                                                                     : "derived subsequence comparison transitions with range aggregation";
                         budget.stats.states = result.model->dimension();
                         budget.stats.nonzeros = result.model->nonzeros();
                         detail::finish(result, budget);
@@ -440,7 +440,7 @@ LearnResult<OrderedNumericModel<F>> learn(const OrderedNumericProblem<F>& p, con
                 if (report.passed) {
                     result.status = report.complete_domain ? Status::Certified : Status::Validated;
                     result.model = std::move(model);
-                    result.message = "learned endpoint comparison recurrences";
+                    result.message = "derived endpoint comparison recurrences";
                     budget.stats.states = result.model->dimension();
                     budget.stats.nonzeros = result.model->nonzeros();
                     detail::finish(result, budget);

@@ -102,12 +102,16 @@ def insertions(schema, oracle, n, col, k):
         return
 
     def row(values):
-        return [oracle.ask({n: len(values), col.array: list(values), k: j}) for j in range(len(values))]
+        probes = [{n: len(values), col.array: list(values), k: j} for j in range(len(values))]
+        if not all(schema.domain.legal(x) for x in probes):
+            return None
+        return [oracle.ask(x) for x in probes]
 
     # Observe changes along covers of the multiset lattice. Reuse a row
     # across all extensions with the same prefix.
     # A point mass on an equal pair is a cheap filter for rank statistics.
-    if sum(bool(v) for v in row((first, first))) != 1:
+    pair = row((first, first))
+    if pair is None or sum(bool(v) for v in pair) != 1:
         return
     table = {(first,): [1]}
     equations = []
@@ -117,6 +121,8 @@ def insertions(schema, oracle, n, col, k):
                 continue
             old = table[vs[:-1]]
             new = table[vs] = row(vs)
+            if new is None:
+                return
             same = vs.count(vs[-1]) - 1
             for j, y in enumerate(new):
                 eq = []
@@ -209,7 +215,10 @@ def carries(schema, oracle, n, col):
         return
     # A repeated singleton first changes its answer at the transfer radix.
     for r in range(1, min(hi - 1, 6) + 1):
-        y = oracle.ask({n: r, col.array: [a] * r})
+        x = {n: r, col.array: [a] * r}
+        if not schema.domain.legal(x):
+            return
+        y = oracle.ask(x)
         if y != 1:
             if r >= 2 and y == 2:
                 for sign in (1, -1):
@@ -218,7 +227,7 @@ def carries(schema, oracle, n, col):
 
 
 def infer_frequencies(schema, oracle, seed, log):
-    if schema.kind != "modular" or schema.domain.constraints or len(schema.lengths) != 1:
+    if schema.kind != "modular" or schema.domain.structural or len(schema.lengths) != 1:
         return []
     cols = columns(schema)
     if len(cols) != 1 or cols[0].attr:
@@ -239,7 +248,7 @@ def infer_frequencies(schema, oracle, seed, log):
         rng = Random(seed ^ 0x43A1)
         a, b = schema.small_bounds(ref(c))
         for x in samples(schema, seed, 48):
-            if a < b and len(x[c.array]) >= 2:
+            if a < b and len(x[c.array]) >= 2 and not schema.domain.bounds.rows:
                 x[c.array] = [rng.randint(a, min(a + 3, b)) for _ in x[c.array]]
                 rng.shuffle(x[c.array])
             yield x

@@ -273,7 +273,7 @@ def execute(command, data, timeout, memory, role, output_limit=1 << 20, env=None
             ):
                 if kind in message:
                     raise Failure(kind, f"{role} reported {kind}")
-            if role == "Learner" and p.returncode == 1 and message.startswith("NotFound "):
+            if role == "Derivation" and p.returncode == 1 and message.startswith("NotFound "):
                 raise Failure("GrammarExhausted", message[-1000:])
             raise Failure(role + "Error", f"exit {p.returncode} {message[-1000:]}")
         out.seek(0)

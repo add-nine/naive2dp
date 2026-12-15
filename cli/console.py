@@ -9,32 +9,161 @@ COMMANDS = {
     "sync": "入力宣言から input.hpp を更新する",
     "naive": "愚直解をコンパイルして ./naive を作る",
     "test": "愚直解を samples/ の入出力例と照合する",
-    "learn": "規則を推定し、検証を通過した solver.cpp を保存する",
+    "derive": "DP を導出し、検査を通過した solver.cpp を保存する",
     "stress": "solver.cpp と愚直解を追加の入力で比較する",
-    "explain": "直近の学習結果と反例を確認する",
+    "explain": "直近の導出結果と反例を確認する",
     "replay": "保存した反例を再実行する",
     "doctor": "コンパイラ、フォーマッタ、依存関係を確認する",
     "schema": "解釈した入力宣言を表示する",
     "emit": "検証済みの候補から solver.cpp を復元する",
-    "contest-audit": "ローカルの生成元と出力の一致を調べる",
+    "check-source": "指定したコミットと手元の生成記録・提出ファイルを照合する",
 }
 
+# The schedule keys are stable identifiers in reports. Use the same description
+# for terminal output and for the calculation method in submitted C++.
 METHODS = {
-    "capacity": "重さごとの最大価値",
-    "value": "価値ごとの最小重量",
-    "range-lazy": "遅延セグメント木",
-    "range-scan": "区間の直接更新",
-    "component-split": "連結成分ごとの部分集合 DP",
-    "interval-product": "区間 DP",
-    "anchored-split": "部分集合の分割",
-    "count-lattice": "文字ごとの使用数と費用の DP",
-    "semiring-power": "行列累乗",
-    "digit-product": "桁 DP",
-    "triangle": "三角形の表を使う漸化式",
-    "reroot": "全方位木 DP",
-    "scalar": "文字列・数列の状態遷移",
-    "bellman": "ベルマン方程式",
+    # 再帰・漸化式
+    "rolling-recurrence": "再帰の終端から 2 層の表を交互に更新する DP",
+    "live-suffix": "再帰で参照する直近の記号だけを保持する DP",
+    "conserved-sum": "総和から最後の変数を復元して次元を減らす DP",
+    "prefix-reduction": "累積和で区間内の遷移をまとめる DP",
+    "equality-quotient": "座標の一致・不一致で状態をまとめる DP",
+    "quotient-memo": "整数除算で到達する引数だけを記録するメモ化再帰",
+    "ranked-memo": "再帰の結果に必要な引数をキーとするメモ化再帰",
+    "ranked-tabulation": "残量の小さい順に表を埋める部分集合 DP",
+    "branch-quotient": "遷移先が同じ選択肢をまとめる有限状態 DP",
+    "layer-counts": "遷移先ごとに分岐数を掛けて各層の個数を求める DP",
+    "linear-sequence": "直近の数項から次の項を求める定係数線形漸化式",
+    "triangle": "行の長さが一つずつ増える表を埋める漸化式",
+    "rolling-rows": "直前の行と現在の行だけを保持する DP",
+    "cyclic-rows": "行内の循環を等比級数で解く DP",
+    "predecessor": "条件を満たす遷移先があるかを添字の昇順に求める DP",
+    # 選択・部分和
+    "capacity": "重さの和を添字とするナップサック DP",
+    "value": "価値ごとに最小重量を求めるナップサック DP",
+    "bitset": "到達可能な和をビット集合で管理する部分和 DP",
+    "rolling": "直前の選択と和を状態とする 2 層の DP",
+    "forward": "和の昇順に更新する個数制限なしナップサック DP",
+    "window": "区間和で個数制限付きの遷移をまとめる部分和 DP",
+    "mixed-radix": "複数の和を上限で打ち切って添字にまとめる DP",
+    "quotient-scan": "和を判定に必要な範囲や余りでまとめる DP",
+    "saturated-min": "目標以上の和を一つにまとめて最小費用を求める DP",
+    "projected-scan": "和の等式を線形結合で表す部分和 DP",
+    "spaced-projection": "値の間隔を満たす接頭辞から遷移する部分和 DP",
+    "sort-then-shift": "上限を決める要素を固定して組み合わせを数える部分和 DP",
+    "guarded-shift": "選択前の和が上限以内のときだけ遷移する DP",
+    "deadline-shift": "選択後の和の上限が小さい順に処理する DP",
+    "subset-halves": "左右の部分集合の和を組み合わせる半分全列挙",
+    "count-residue": "選んだ個数と和の余りごとに最大の和を求める DP",
+    "choice-rows": "各行で一つ選び、和ごとの最適値を求める DP",
+    "difference-window": "同じ差の選択肢をまとめて単調キューで最適化する DP",
+    "ranked-scan": "選んだ個数を添字として選択順ごとの得点を最適化する DP",
+    "linear-sort": "線形式ごとに得点をソートして指定個数を選ぶ貪欲法",
+    "independent-prefix": "選択条件を満たす接頭辞まで戻って遷移する DP",
+    # 集合・割り当て
+    "subset": "使用済みの列をビット集合で管理する割り当て DP",
+    "anchored-split": "各組の合計の二乗和を最小化する部分集合 DP",
+    "anchored-partition": "先頭を含む組を固定し、組内の得点を最適化する部分集合 DP",
+    "component-split": "根を含む連結成分を固定して辺の選び方を数える部分集合 DP",
+    "cover": "使用済みの値をビット集合で管理する連結成分ごとの割り当て DP",
+    # 履歴・文字列
+    "scalar": "文字列・数列から状態遷移を復元する DP",
+    "history": "選択履歴を有限状態にまとめた部分和 DP",
+    "history-bitset": "選択履歴ごとに到達可能な和をビット集合で管理する DP",
+    "history-value": "選択履歴と価値ごとに最小重量を求める DP",
+    "history-index": "各行の操作履歴と和を状態とする DP",
+    "history-score": "各行の操作履歴ごとに得点を最適化する DP",
+    "weighted-history": "和ごとに選択履歴の重みを遷移行列で更新する DP",
+    "reverse-dfa": "末尾から入力を読む決定性有限オートマトン",
+    "parallel-residual": "各文字列を独立に処理して判定結果を組み合わせる DP",
+    "count-lattice": "文字ごとの使用数と累積費用を状態とする DP",
+    "dictionary-fold": "末尾に一致する辞書の単語を使う文字列分割 DP",
+    "lcp-stack": "単調スタックを使った共通接頭辞の長さの集計",
+    "backtrack": "接頭辞の DP 表を逆にたどる最長共通部分列の復元",
+    # 比較・順序
+    "comparison": "隣り合う行で選んだ値を比較して数える DP",
+    "rank-prefix": "末尾の順位ごとの累積和を使う順列 DP",
+    "rank-fold": "末尾の値を座標圧縮し、大小関係ごとに部分列を集計する DP",
+    "subset-fold": "使用済みの値の集合と有限状態を組み合わせる DP",
+    "extremum-fold": "選んだ値の最小値または最大値を記録する有限状態 DP",
+    "paired-register": "過去の二つの値との比較で選択を決める DP",
+    "chain-insertion": "行挿入で単調部分列の長さの和を最大化する DP",
+    "chain-edits": "変更回数と末尾の位置を状態とする最長単調部分列 DP",
+    "group-endpoints": "グループごとに終了位置別の最適値を更新する DP",
+    "multiplicity-insert": "同じ値の出現回数から挿入位置の重みを求める DP",
+    "carry-suffix": "繰り上がりの個数ごとに累積和で遷移をまとめる DP",
+    # 区間・経路
+    "path": "直前に通れる位置を列挙して経路の費用を最適化する DP",
+    "li-chao": "Li Chao Tree で二次費用の遷移を最適化する DP",
+    "ends": "左右どちらの端を取るかで得点差を更新する区間 DP",
+    "split": "分割位置を全探索して併合費用を最適化する区間 DP",
+    "interval-direct": "分割位置ごとに禁止条件を直接調べる区間 DP",
+    "interval-product": "分割位置ごとに左右の場合の数を掛けて足す区間 DP",
+    "paired-interval": "左端の相手を固定して内側と右側に分ける区間 DP",
+    "interval-convolution": "移動幅ごとの寄与を区間和でまとめる DP",
+    "periodic-cuts": "区間番号の周期と累積和の余りで分割を数える DP",
+    "layered-cuts": "区間数と累積和の余りで分割を数える DP",
+    "range-add-optimum": "最後に選んだ位置ごとの最適値を区間加算で更新する DP",
+    "range-scan": "区間の直接走査による更新と集計",
+    "range-lazy": "遅延セグメント木による区間更新と集計",
+    # グラフ・木
+    "topological": "トポロジカル順に最長経路を求める DAG 上の DP",
+    "edge-scan": "各ステップで全辺をたどり、終点ごとに集計する DP",
+    "semiring-power": "遷移行列の累乗で指定した長さの経路を集計する DP",
+    "matrix-power": "遷移行列の累乗による経路数の集計",
+    "ordered-allocation": "頂点を容量順に処理し、隣接頂点を選ぶナップサック DP",
+    "branch-allocation": "頂点ごとの容量内で利得の大きい枝から選ぶ木 DP",
+    "postorder": "子の配置数を辺の条件に従って掛け合わせる木 DP",
+    "tree-convolution": "部分木の表を連結成分数ごとに畳み込む木 DP",
+    "forest-boundary": "頂点の次数と連結成分数を状態とする木 DP",
+    "neighborhood": "隣接頂点の色をまとめて頂点の寄与を数える木 DP",
+    "reroot": "各辺の両方向の寄与から全頂点の答えを求める全方位木 DP",
+    "branch-reroot": "隣接する枝の状態を送り先ごとにまとめる全方位木 DP",
+    "path-reroot": "経路外の枝数に応じて状態を更新する全方位木 DP",
+    "path-polynomial": "木の各辺の通過回数を重みとする生成関数の積",
+    # 格子・桁
+    "directional": "方向別の累積和を障害物で区切るグリッド DP",
+    "sparse-lattice": "最初に通る禁止点ごとに経路数を引く格子 DP",
+    "row-automaton": "各行を一つの記号として読む有限オートマトン",
+    "cell-frontier": "走査済みの領域の境界をビットで表す輪郭 DP",
+    "binary-row": "隣り合う値の差分が等しい行をまとめて数える DP",
+    "tight-residue": "上限との一致と桁の重みの累積和の余りを持つ桁 DP",
+    "digit-product": "桁ごとの判定に必要な状態を組み合わせる桁 DP",
+    # 生成関数・確率
+    "total": "全要素の和と目標値の一致判定",
+    "sparse-product": "部分和の個数を生成関数の係数として求める DP",
+    "polynomial": "指定次数で打ち切りながら生成関数を順に掛ける DP",
+    "product-tree": "分割統治と畳み込みによる生成関数の積",
+    "block-product": "同じ増分が続く区間ごとに多項式を順に掛ける DP",
+    "block-convolution": "区間ごとの多項式を分割統治で掛け合わせる畳み込み",
+    "distribution": "表が出た回数ごとに確率を更新する DP",
+    "histogram": "残量ごとの個数から終了までの期待回数を求める DP",
+    "bellman": "ベルマン方程式で期待費用を最小化する DP",
 }
+
+# The native solver reports the selected model separately from its shared schedule.
+SCALAR_METHODS = {
+    "word": "記号ごとの遷移行列を使う重み付きオートマトン",
+    "dfa": "入力を先頭から読む決定性有限オートマトン",
+    "segment": "隣り合う区間の状態を順に結合する DP",
+    "subsequence": "使用した文字の集合と末尾の文字で部分列を数える DP",
+    "monotone": "セグメント木で単調部分列の得点を最適化する DP",
+    "split": "左右の費用と区間全体の費用を合わせる区間 DP",
+    "register": "列全体の状態と値ごとの状態を同時に更新する DP",
+    "numeric": "入力値の多項式で遷移の重みを求める DP",
+    "adjacent": "隣接する値の大小関係を読む重み付きオートマトン",
+    "ordered": "Fenwick 木で末尾の値ごとに部分列を集計する DP",
+    "endpoints": "部分列の両端の大小関係と間隔を使う DP",
+    "tropical": "遷移の重みを足して状態ごとの最適値を更新する DP",
+}
+
+
+def method_name(plan):
+    name = plan.get("schedule")
+    if name == "scalar":
+        return SCALAR_METHODS.get(plan.get("scalar_method"), METHODS[name])
+    return METHODS.get(name)
+
 
 HINTS = {
     "MissingSpec": "入力宣言がありません。n2dp init で雛形を作るか --source でファイルを指定してください。",
@@ -51,9 +180,9 @@ HINTS = {
     "OracleError": "愚直解が異常終了しました。配列の添字やシフト幅を確認してください。",
     "OracleInconsistent": "同じ入力で答えが変わりました。初期化と乱数の使用を確認してください。",
     "OracleRangeInsufficient": "必要な入力を試せません。入力宣言と愚直解を実行できる範囲を確認してください。",
-    "BudgetExceeded": "学習・検証の時間切れです。--budget で合計時間を変更できます。",
+    "BudgetExceeded": "導出・検証の時間切れです。--budget で合計時間を変更できます。",
     "ProductionTooLarge": "本番制約で計算量またはメモリの予算を超えました。まず入力の上限を確認してください。",
-    "InsufficientObservations": "学習に使っていない検証入力が足りません。試せる入力の範囲を確認してください。",
+    "InsufficientObservations": "規則の推定に使っていない検証入力が足りません。試せる入力の範囲を確認してください。",
     "GrammarExhausted": "観測と一致する規則を発見できませんでした。まず n2dp test で愚直解を確認してください。",
     "VerificationFailed": "検査で答えの不一致が見つかりました。",
     "SolverInvalidOutput": "提出コードの出力形式が宣言と一致しません。",
@@ -93,14 +222,27 @@ def ranges(bounds):
 def summary(r, detail=False):
     plan = r.get("plan", {})
     tests = r.get("tests", {})
-    if name := plan.get("schedule"):
-        label = METHODS.get(name, name)
-        print(f"実行方法  {label}" + (f" ({name})" if detail and label != name else ""))
+    if label := method_name(plan):
+        print(f"実行方法  {label}")
     if cost := plan.get("symbolic_operations"):
         print(f"計算量    {cost}")
     if memory := plan.get("peak_bytes"):
         print(f"メモリ    {memory / 2**20:.2f} MiB（推定）")
     if detail:
+        if generator := r.get("generator"):
+            revision = generator["revision"] or "未確認（変更あり、または Git 情報なし）"
+            print("生成元   ", generator["repository"])
+            print("生成時の版", revision)
+        model = r.get("model", {})
+        if model.get("topology") == "layered-recurrence":
+            print("依存順   ", model["rank"])
+            for axis in model["state"]:
+                if isinstance(axis, dict):
+                    print(f"状態      {axis['name']}  {axis['lower']}〜{axis['upper']} ({axis['kind']})")
+        trace = model.get("trace")
+        if isinstance(trace, dict) and (case := trace.get("position_only_counterexample")):
+            print("位置だけでは答えを区別できない入力")
+            print(case.rstrip())
         if bounds := r.get("profile", {}).get("selected_ranges"):
             print("測定範囲 ", ranges(bounds))
         for bounds in r.get("search_ranges", []):
@@ -119,6 +261,10 @@ def result(args, r):
     elif command == "doctor":
         print(r["compiler"])
         print(f"{r['formatter']}  /  {r['platform']}  /  AC Library・Boost 確認済み")
+        if r["generator_clean"]:
+            print("ツールの版", r["revision"])
+        else:
+            print("ツールの版は未確認です。変更があるか、Git の情報がありません。")
     elif command == "sync":
         print(f"{r['header']} を更新しました。出力型は {r['output']['type']} です。")
     elif command == "naive":
@@ -130,8 +276,8 @@ def result(args, r):
         else:
             print(f"愚直解のサンプル照合  {t['oracle_samples']}/{t['samples']} 件一致")
             if t["skipped"]:
-                print(f"範囲外の {t['skipped']} 件は未検査です。learn で生成コードと照合します。")
-    elif command in ("learn", "stress", "explain"):
+                print(f"範囲外の {t['skipped']} 件は未検査です。n2dp derive で生成コードと照合します。")
+    elif command in ("derive", "stress", "explain"):
         if r["status"] == "OK":
             print("検証を通過しました。全入力での正しさは未証明です。")
         else:
@@ -140,8 +286,10 @@ def result(args, r):
                 print(r["message"])
         summary(r, command == "explain")
         if r.get("stale"):
-            print("注意  直近の検証結果を現在の solver.cpp に適用できません。再学習してください。")
-        elif command == "learn":
+            print(
+                "注意  直近の検証結果を現在の solver.cpp に適用できません。n2dp derive を再実行してください。"
+            )
+        elif command == "derive":
             print("保存先    solver.cpp")
         if case := r.get("counterexample"):
             print("反例     ", case)
@@ -149,8 +297,10 @@ def result(args, r):
         print("検証済みの候補を solver.cpp に復元しました。")
     elif command == "replay":
         print("今回は反例を再現しませんでした。")
-    elif command == "contest-audit":
-        print("手元の生成元と出力を確認しました。大会での利用可否は別途確認してください。")
+    elif command == "check-source":
+        print("生成元   ", r["repository"])
+        print("コミット ", r["release"])
+        print("手元のファイルと生成記録が一致しました。公開日時と大会での利用可否は確認していません。")
 
 
 def failure(args, kind, message, case=None):
@@ -159,7 +309,8 @@ def failure(args, kind, message, case=None):
         print(message, file=sys.stderr)
     if case:
         print(f"反例  {case}", file=sys.stderr)
-    if args.command == "learn" and Path("solver.cpp").exists():
+    if args.command == "derive" and Path("solver.cpp").exists():
         print(
-            "注意  solver.cpp は今回の学習結果ではありません。提出前に再学習してください。", file=sys.stderr
+            "注意  solver.cpp は今回の導出結果ではありません。提出前にn2dp derive を再実行してください。",
+            file=sys.stderr,
         )

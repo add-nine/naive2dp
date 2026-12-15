@@ -1,4 +1,4 @@
-"""Generate C++ from inferred models and run the native scalar learners."""
+"""Generate C++ from inferred models and run the native scalar algorithms."""
 
 import json
 import os
@@ -10,6 +10,7 @@ from contract import Failure, require
 from kernels import Kernel, indexed_portfolio
 from process import ROOT, execute, formatted, toolchain
 from profiling import training_schemas
+from project import oracle_call, oracle_header
 from rewrites import obligations
 from search import search
 
@@ -29,21 +30,9 @@ def solver_main(schema):
     if not schema.domain.cases:
         return MAIN
     return MAIN.replace(
-        "auto x = read_input();", "int cases; cin>>cases; while(cases--){auto x=read_input();"
+        "auto x = read_input();",
+        "int cases; cin>>cases; while(cases--){auto x=read_input();",
     ).replace("print_answer(solve(x));", "print_answer(solve(x));}")
-
-
-def provenance(source, identity):
-    comments = "\n".join(("// " + line).rstrip() for line in source.splitlines())
-    return f"""// naive2dp: Validated
-// 小さい入力での検証を通過した推定結果です。
-// 全工程がルールベースのアルゴリズムによって行われています。
-// 詳細: https://github.com/add-nine/naive2dp
-// 入力仕様と愚直解の SHA-256: {identity}
-// 生成に使用したコード
-{comments}
-//
-"""
 
 
 def step_source(schema, source, exact, *, manual=False):
@@ -72,7 +61,7 @@ def oracle_source(schema, source, *, manual=False):
     if schema.function == "step":
         return step_source(schema, source, True, manual=manual)
     main = solver_main(schema) if manual else MAIN
-    return schema.header() + source + "\n" + main.replace("solve(x)", schema.function + "(x)")
+    return oracle_header(schema) + source + "\n" + main.replace("solve(x)", oracle_call(schema))
 
 
 def scalar_adapter(schema, source, args):
@@ -80,7 +69,6 @@ def scalar_adapter(schema, source, args):
         schema.labels
         or schema.domain.cases
         or schema.domain.constraints
-        or schema.derived
         or schema.shifted
         or any(c.get("offset") or c.get("spaced") for c in schema.columns.values())
         or len(schema.lengths) != 1
@@ -93,36 +81,45 @@ def scalar_adapter(schema, source, args):
     s = schema.fields[key]
     low, high = schema.fields[n]["min"], schema.fields[n]["max"]
     read = [r for row in schema.data["input"] for r in row["read"]]
-    if s["type"] == "string" and read == [n, key]:
-        spec = f"dp::sized(dp::word({json.dumps(s['alphabet'])},{low},{high}))"
+    if s["type"] == "string" and read in ([n, key], [key]):
+        spec = f"dp::word({json.dumps(s['alphabet'])},{low},{high})"
+        if read == [n, key]:
+            spec = f"dp::sized({spec})"
         key_type, encode, decode = "string", "a", f"x.{key}=data;"
     elif s["type"] == "array" and s["element"]["type"] in ("int", "int64") and read == [n, key + "[$i]"]:
         item = s["element"]
         if schema.small_bounds(key + "[$i]") != (item["min"], item["max"]):
-            raise Failure("OracleRangeInsufficient", "scalar array learner requires the full element range")
+            raise Failure(
+                "OracleRangeInsufficient",
+                "scalar array analysis requires the full element range",
+            )
         spec = f"dp::array(dp::integer({item['min']},{item['max']}),{low},{high})"
         key_type = "vector<long long>"
         encode = "dp::detail::encode_numbers(a)"
         decode = f"istringstream input(data);long long v;while(input>>v)x.{key}.push_back(v);"
     else:
         return None
-    require(schema.small_bounds(n)[0] == low, "scalar learner requires the declared minimum length")
+    require(
+        schema.small_bounds(n)[0] == low,
+        "scalar analysis requires the declared minimum length",
+    )
     result = "worker.query(" + encode + ")"
     if schema.kind == "modular":
         result = f"dp::ModInt<{schema.output['modulus']}>({result})"
     return (
-        schema.header()
+        oracle_header(schema)
         + "\n"
         + source
         + "\n"
         + (HERE / "bridge.hpp").read_text()
         + f"""
+#define NAIVE2DP_CLI_PROVENANCE
 #include <naive2dp/naive2dp.hpp>
 namespace dp = naive2dp;
 int main() {{
     ScalarWorker worker({max(1, int(args.oracle_limit * 1000))}, [](const string& data) {{
         Input x{{}}; {decode} x.{n}=x.{key}.size();
-        return {schema.function}(x);
+        return {oracle_call(schema)};
     }});
     ofstream trace(".n2dp/queries.txt");
     auto oracle=[&](const {key_type}& a) {{
@@ -134,7 +131,6 @@ int main() {{
     options.time_limit=chrono::milliseconds({int(args.budget * 1000)});
     options.memory_limit={args.memory}ULL;
     options.auto_oracle_max_length={schema.small_bounds(n)[1]}ULL;
-    options.oracle_source={json.dumps(source, ensure_ascii=False)};
     return dp::run(oracle,{spec},options);
 }}
 """
@@ -156,10 +152,20 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             },
         )
         return formatted(step_source(schema, source, False)), None, set()
-    if args.analyze:
-        from continuations import discover
+    if args.analyze or getattr(args, "recursion", None) or getattr(args, "layered", None):
+        from continuations import discover, recursive_model
 
-        traced = discover(schema, source, oracle, args, log, compile_unit)
+        if candidate := getattr(args, "recursion", None):
+            result = recursive_model(schema, candidate, oracle, args, compile_unit, log, report)
+            if result:
+                code, reference = result
+                return (
+                    formatted(schema.header() + code + solver_main(schema)),
+                    reference,
+                    set(),
+                )
+
+        traced = discover(schema, source, oracle, args, log, compile_unit) if args.analyze else None
         if traced:
             model, plan, probe = traced
             report.update(
@@ -168,7 +174,47 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
                 plan=asdict(plan),
                 interventions={"requests": probe.requests, "inputs": len(probe.seen)},
             )
-            return formatted(schema.header() + model.cpp(plan) + solver_main(schema)), model, probe.seen
+            return (
+                formatted(schema.header() + model.cpp(plan) + solver_main(schema)),
+                model,
+                probe.seen,
+            )
+
+        candidate = getattr(args, "layered", None)
+        if candidate:
+            plan = candidate.plan(schema)
+            if (
+                plan.operations <= args.max_operations
+                and plan.peak_bytes <= args.memory
+                and plan.live_cells < 2**31
+            ):
+                from frontier import Frontier, observe_projection
+
+                info = candidate.describe()
+                probes = set()
+                if isinstance(candidate, Frontier):
+                    info["trace"], probes = observe_projection(
+                        candidate, schema, oracle, compile_unit, args.seed
+                    )
+                report.update(assistance_level="O1", model=info, plan=asdict(plan))
+                log(
+                    "plan",
+                    schedule=plan.schedule,
+                    operations=plan.operations,
+                    cells=plan.live_cells,
+                    bytes=plan.peak_bytes,
+                )
+                return (
+                    formatted(schema.header() + candidate.cpp() + solver_main(schema)),
+                    None,
+                    probes,
+                )
+            log(
+                "recursion",
+                declined="ProductionTooLarge",
+                operations=plan.operations,
+                bytes=plan.peak_bytes,
+            )
 
     extra = (
         [] if schema.shifted else indexed_portfolio(schema, source, args, oracle, compile_unit, log, report)
@@ -183,7 +229,10 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             with oracle.window(window):
                 found = search(window, oracle, args, log, extra)
         except Failure as error:
-            if window is schema or error.kind not in ("OracleRangeInsufficient", "ProductionTooLarge"):
+            if window is schema or error.kind not in (
+                "OracleRangeInsufficient",
+                "ProductionTooLarge",
+            ):
                 raise
             log("widen", reason=error.kind)
             continue
@@ -215,21 +264,30 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
                 }
             )
             report["evidence"]["proof_scope"].append("control normalization on all decision words only")
-        return formatted(schema.header() + model.cpp(plan) + solver_main(schema)), model, seen
+        return (
+            formatted(schema.header() + model.cpp(plan) + solver_main(schema)),
+            model,
+            seen,
+        )
 
     adapter = scalar_adapter(schema, source, args)
     if adapter is None:
         raise Failure("GrammarExhausted", "no model consistent with the observations and contract")
-    learner = compile_unit(adapter, "learner")
+    engine = compile_unit(adapter, "derive")
     env = dict(os.environ, NAIVE2DP_CLANG_FORMAT=toolchain()[1], NAIVE2DP_EXPLAIN="1")
-    cpp, diagnostic = execute([learner], "", oracle.budget.remaining(), args.memory, "Learner", 16 << 20, env)
+    cpp, diagnostic = execute(
+        [engine], "", oracle.budget.remaining(), args.memory, "Derivation", 16 << 20, env
+    )
     if not cpp.startswith("// naive2dp:"):
         raise Failure("GrammarExhausted", diagnostic)
     for line in diagnostic.splitlines():
         if line.startswith("n2dp-plan "):
             plan = json.loads(line.removeprefix("n2dp-plan "))
             if plan["operations"] > args.max_operations or plan["peak_bytes"] > args.memory:
-                raise Failure("ProductionTooLarge", "selected scalar learner exceeds production limits")
+                raise Failure(
+                    "ProductionTooLarge",
+                    "selected scalar algorithm exceeds production limits",
+                )
             report["plan"] = {"schedule": "scalar", **plan}
             log("plan", **report["plan"])
     report.update(model={"topology": "scalar", "diagnostics": diagnostic.splitlines()})

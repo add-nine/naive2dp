@@ -174,7 +174,7 @@ int run_grid(Fn& fn, const GridInput& s, const Options& o) {
     r.seed = o.seed;
     r.validation.passed = true;
     r.model = std::move(m);
-    r.message = "部分長方形から学習したマスごとの遷移";
+    r.message = "部分長方形から復元したマスごとの遷移";
     r.statistics = budget.stats;
     r.statistics.states = 1;
     r.statistics.elapsed_seconds = budget.elapsed();

@@ -26,7 +26,7 @@ std::string scalar_cpp(bool runtime_modulus = false, std::optional<std::uint64_t
         "lower function-field models through an indexed or parametric problem before code generation");
     if constexpr (prime_scalar<F>) {
         if (runtime_modulus || (output_modulus && *output_modulus != F::modulus)) {
-            throw std::invalid_argument("a prime-field model is tied to its learned modulus");
+            throw std::invalid_argument("a prime-field representation requires the original modulus");
         }
         output_modulus = F::modulus;
     }

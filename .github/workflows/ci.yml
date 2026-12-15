@@ -38,18 +38,29 @@ jobs:
           printf '4\nAABB\n' > samples/01.in
           printf '4\n' > samples/01.out
           ../install/bin/n2dp test
-          ../install/bin/n2dp learn
+          ../install/bin/n2dp derive
+          grep -Fxq '// 生成元 https://github.com/add-nine/naive2dp' solver.cpp
+          grep -Fxq "// 使用した版 https://github.com/add-nine/naive2dp/tree/$(git rev-parse HEAD)" solver.cpp
+          grep -Fxq '// naive2dp は、ルールベースのアルゴリズムを用いて DP を導出し、C++ のコードを出力します。' solver.cpp
+          grep -Fxq '// 計算方法 記号ごとの遷移行列を使う重み付きオートマトン' solver.cpp
+          grep -Fxq '// 導出に用いたコード（コメントによる入出力形式と制約の指定、愚直解を記述した naive 関数）' solver.cpp
+          if grep -Fq 'SHA-256' solver.cpp; then exit 1; fi
+          ../install/bin/n2dp check-source --release "$(git rev-parse HEAD)"
           "$CXX" -std=c++23 -O2 -I../../third_party/ac-library solver.cpp -o solver
           ./solver < samples/01.in > actual.out
           diff -u samples/01.out actual.out
-      - name: Generate and run both example solvers
+      - name: Generate and run the example solvers
         run: |
-          for example in knapsack range-updates; do
+          for example in knapsack range-updates derangements rolling; do
             cp -R "examples/$example" "build/$example"
             (
               cd "build/$example"
               ../../n2dp test
-              ../../n2dp learn
+              ../../n2dp derive
+              method=$(../../n2dp explain | sed -n 's/^実行方法  //p')
+              test -n "$method"
+              grep -Fxq "// 計算方法 $method" solver.cpp
+              ../../n2dp check-source --release "$(git rev-parse HEAD)"
               ../../n2dp stress
               "$CXX" -std=c++23 -O2 -I../../third_party/ac-library solver.cpp -o solver
               ./solver < samples/01.in > actual.out

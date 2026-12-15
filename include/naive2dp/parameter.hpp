@@ -107,7 +107,7 @@ Polynomial<F> interpolate_consecutive(const std::vector<F>& values, long long ba
 template <class F>
 LearnResult<ParametricWordModel<F>> learn(const ParametricWordProblem<F>& p, const Options& options = {}) {
     static_assert(is_field<F>,
-                  "parametric learning requires a field; integer oracles are promoted by the umbrella API");
+                  "parametric inference requires a field; integer oracles are promoted by the umbrella API");
     LearnResult<ParametricWordModel<F>> result;
     detail::Budget budget(options);
     try {
@@ -282,7 +282,7 @@ LearnResult<ParametricWordModel<F>> learn(const ParametricWordProblem<F>& p, con
             }
         }
         if (result) {
-            result.message = "full parameter domain emitted without runtime learning";
+            result.message = "generated rules cover the full parameter domain";
             budget.stats.states = result.model->dimension();
             budget.stats.nonzeros = result.model->nonzeros();
         } else {

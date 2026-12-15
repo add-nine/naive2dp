@@ -1,5 +1,7 @@
 # はじめての naive2dp
 
+大会で使う場合は、先に[利用前の確認事項](../cli/contest.md)を確認してください。
+
 ## 準備
 
 Python 3.11 以降が必要です。macOS と Linux の x86-64、AArch64 を対象にしています。macOS では `sandbox-exec`、Linux では seccomp を使用します。コンパイラには `<bits/stdc++.h>` と C++23 の `std::println` が使える GCC を推奨します。
@@ -31,11 +33,11 @@ build/cli-env/bin/python -m pip install PyYAML z3-solver
 ```sh
 ./n2dp naive
 printf '4\nAABB\n' | ./naive
-./n2dp learn
+./n2dp derive
 ./n2dp explain
 ```
 
-`./naive` を実行してサンプルを貼り付けることもできます。上の入力なら `4` と表示されます。ファイルを編集したら、再度 `./n2dp naive` を実行してビルドし直します。手動で実行する愚直解には学習時の制限がかからないので、小さな入力を使ってください。
+`./naive` を実行してサンプルを貼り付けることもできます。上の入力なら `4` と表示されます。ファイルを編集したら、再度 `./n2dp naive` を実行してビルドし直します。手動で実行する愚直解には `derive` の実行制限がかからないので、小さな入力を使ってください。
 
 ## 任意のディレクトリから使う
 
@@ -46,7 +48,7 @@ cmake --install build --prefix "$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-インストール先には CLI と学習に必要なヘッダ、雛形、説明書が入ります。コンパイラ、Boost、clang-format は設定した環境のものを利用します。Python の追加パッケージが必要な場合は、そのパッケージが入った仮想環境を有効にしてください。
+インストール先には CLI と導出に使うヘッダ、雛形、説明書が入ります。コンパイラ、Boost、clang-format は設定した環境のものを利用します。Python の追加パッケージが必要な場合は、そのパッケージが入った仮想環境を有効にしてください。
 
 ## 最初の一問
 
@@ -58,7 +60,7 @@ cd build/knapsack-demo
 ../../n2dp init
 ```
 
-`init` は同梱の文字列の例と同じ雛形を作ります。既存のファイルは上書きしません。ここでは重さの合計が W 以下になる品物の選び方のうち、価値の合計の最大値を求めます。入力宣言には本番の制約をそのまま書きます。学習用の大きさは自動で決まります。`problem.cpp` を次の内容にしてください。
+`init` は同梱の文字列の例と同じ雛形を作ります。既存のファイルは上書きしません。ここでは重さの合計が W 以下になる品物の選び方のうち、価値の合計の最大値を求めます。入力宣言には本番の制約をそのまま書きます。愚直解を実行する入力の大きさは自動で決まります。`problem.cpp` を次の内容にしてください。
 
 ```cpp
 /* n2dp
@@ -88,12 +90,12 @@ mkdir samples
 printf '4 7\n2 3\n4 8\n7 10\n2 4\n' > samples/01.in
 printf '12\n' > samples/01.out
 ../../n2dp test
-../../n2dp learn
+../../n2dp derive
 ../../n2dp explain
 ../../n2dp stress --seed 76543 --cases 100
 ```
 
-`sync` はエディタの補完用に `input.hpp` を作ります。`naive`、`test`、`learn`、`stress` でも自動で同期します。`test` でサンプルと愚直解を照合し、`learn` が成功すると提出用の **`solver.cpp`** ができます。`input.hpp` は提出に不要です。サンプルを置かなければ、`test` は同じ入力への応答が安定しているかだけを調べます。
+`sync` はエディタの補完用に `input.hpp` を作ります。`naive`、`test`、`derive`、`stress` でも自動で同期します。`test` でサンプルと愚直解を照合し、`derive` が成功すると提出用の **`solver.cpp`** ができます。`input.hpp` は提出に不要です。サンプルを置かなければ、`test` は同じ入力への応答が安定しているかだけを調べます。
 
 `explain --json` の `plan.schedule` が `capacity` なら、重さごとに最大価値を保持します。上の例で W の上限を `10^9`、w を `10^5`、v を `1000` に変更すると、価値ごとに最小重量を保持する `value` が候補になります。
 
@@ -104,7 +106,7 @@ printf '12\n' > samples/01.out
 ```sh
 n2dp init --source a.cpp
 n2dp sync --source a.cpp
-n2dp learn --source a.cpp
+n2dp derive --source a.cpp
 ```
 
 `--source abc123/e.cpp` のようにパスも指定できます。`input.hpp` はソースと同じ場所に、`solver.cpp` と検証記録はコマンドを実行した場所に作られます。複数の問題を試すときは、問題ごとに作業ディレクトリを分けると結果を残せます。

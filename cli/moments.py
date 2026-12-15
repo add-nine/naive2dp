@@ -144,7 +144,7 @@ def infer_moments(schema, oracle, seed, log):
         schema.kind != "vector"
         or "modulus" not in schema.output
         or len(schema.fields) != 3
-        or schema.domain.constraints
+        or schema.domain.structural
     ):
         return []
     q = schema.output["length"]
@@ -168,6 +168,8 @@ def infer_moments(schema, oracle, seed, log):
         x = schema.draw(rng, i + 3, size=32)
         for row in x[field]:
             for c in cols:
+                if ref(c).replace("$i", "*") in schema.domain.bounds.limits:
+                    continue
                 a, b = schema.small_bounds(ref(c))
                 row[c.attr] = rng.randint(a, min(b, max(a, x[n]))) if i % 3 else rng.randint(a, b)
         data.append((x, oracle.ask(x)))

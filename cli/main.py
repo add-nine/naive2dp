@@ -9,11 +9,12 @@ import re
 import subprocess
 import sys
 import time
+from itertools import chain
 from pathlib import Path
 
 import console
-from backend import oracle_source, provenance, synthesize
-from challenges import boundaries
+from backend import oracle_source, synthesize
+from challenges import boundaries, literals
 from contract import Failure, Schema, load_yaml, require
 from frontend import source_hints
 from process import (
@@ -34,10 +35,12 @@ from project import (
     EXAMPLE,
     editor_header,
     load,
+    oracle_call,
     project_hash,
     strip_header,
     synchronize,
 )
+from provenance import REPOSITORY, annotate, generator_revision, version_comment
 from templates import template
 
 
@@ -54,14 +57,19 @@ def duration(text):
     return quantity(text, {"": 1, "s": 1, "ms": 0.001, "m": 60})
 
 
+def command_name(name):
+    # Accept older scripts, and record a single canonical name in reports.
+    return {"learn": "derive", "contest-audit": "check-source"}.get(name, name)
+
+
 def arguments():
     p = argparse.ArgumentParser(
         prog="n2dp",
-        description="愚直解と入力宣言から提出用 C++ を生成します。",
+        description="入力宣言と愚直解から、ルールベースのアルゴリズムで DP を導出します。",
         epilog="\n".join(f"  {cmd:14} {text}" for cmd, text in console.COMMANDS.items()),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("command", choices=console.COMMANDS, metavar="COMMAND")
+    p.add_argument("command", type=command_name, choices=console.COMMANDS, metavar="COMMAND")
     p.add_argument("path", nargs="?")
     p.add_argument(
         "--template",
@@ -86,7 +94,10 @@ def arguments():
     p.add_argument("--no-profile", action="store_true", help="愚直解の範囲を自動調整しない")
     p.add_argument("--format", choices=["json", "yaml"], default="json")
     p.add_argument(
-        "--source", type=Path, default=Path("problem.cpp"), help="愚直解のソース（既定は problem.cpp）"
+        "--source",
+        type=Path,
+        default=Path("problem.cpp"),
+        help="愚直解のソース（既定は problem.cpp）",
     )
     p.add_argument("--samples", type=Path)
     p.add_argument("--budget", type=duration, default=60.0)
@@ -98,9 +109,9 @@ def arguments():
     p.add_argument("--oracle-limit", type=duration)
     p.add_argument("--solver-limit", type=duration, default=3.0)
     p.add_argument("--max-operations", type=int, default=500_000_000)
-    p.add_argument("--seed", type=int, help="乱数の seed（learn は 12345、stress は 76543）")
+    p.add_argument("--seed", type=int, help="乱数の seed（derive は 12345、stress は 76543）")
     p.add_argument("--cases", type=int, default=40)
-    p.add_argument("--release")
+    p.add_argument("--release", metavar="SHA", help="check-source で照合する Git コミットの 40 桁の ID")
     p.add_argument("--allow-validated", action="store_true")
     p.add_argument("--analyze", action="store_true", help="GCC によるソース解析も使う")
     p.add_argument("--json", action="store_true", help="機械処理用の JSON で出力する")
@@ -114,48 +125,19 @@ def read_json(path):
     return json.loads(Path(path).read_text())
 
 
-def version():
-    if not (ROOT / ".git").exists():
-        return None
-    result = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "HEAD"], check=False, capture_output=True, text=True
-    )
-    return result.stdout.strip() or None
-
-
-def generator_revision():
-    revision = version()
-    if revision is None:
-        return None, False
-    dirty = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(ROOT),
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-            "--",
-            "cli",
-            "include",
-            "n2dp",
-            "third_party",
-            ".clang-format",
-        ],
-        check=False,
-        capture_output=True,
-    )
-    return revision, bool(revision and not dirty.returncode and not dirty.stdout)
-
-
 def compiler_version():
     compiler, _ = toolchain()
     return subprocess.check_output([compiler, "--version"], text=True).splitlines()[0]
 
 
 def check_current(args, manifest):
-    require(manifest["input_sha256"] == project_hash(args), "stale solver: source or schema changed")
-    require(not manifest.get("refuted_by"), "stress found a counterexample, run learn again")
+    require(
+        manifest["input_sha256"] == project_hash(args),
+        "stale solver: source or schema changed",
+    )
+    require(
+        not manifest.get("refuted_by"), "stress で反例が見つかりました。n2dp derive を再実行してください。"
+    )
 
 
 def init(args):
@@ -202,7 +184,10 @@ def init(args):
     header_path = args.source.with_name("input.hpp")
     paths = {p.resolve() for p in (args.schema, args.source, header_path)}
     require(len(paths) == 3, "source, schema and input.hpp must be separate files")
-    require(not args.source.exists() and not header_path.exists(), "refusing to overwrite project files")
+    require(
+        not args.source.exists() and not header_path.exists(),
+        "refusing to overwrite project files",
+    )
     header = editor_header(schema)
     source = formatted('#include "input.hpp"\n\n' + source)
     if not args.schema.exists():
@@ -215,7 +200,8 @@ def init(args):
 def read_source(args, schema, meta):
     source = strip_header(args.source.read_text())
     if meta["kind"] != "yaml" and schema.function != "step":
-        source += '\nstatic_assert(std::is_same_v<decltype(naive(std::declval<const Input&>())), Answer>, "check @output against naive return type");\n'
+        call = oracle_call(schema, "std::declval<const Input&>()")
+        source += f'\nstatic_assert(std::is_same_v<decltype({call}), Answer>, "check @output against naive return type");\n'
     return source
 
 
@@ -254,10 +240,16 @@ def submit_candidate(args):
     report = read_json("report.json")
     require(
         report["status"] == "OK" and report.get("solver_sha256") == digest(candidate),
-        "last learn failed or candidate changed",
+        "直近の導出に失敗したか、候補の内容が変わっています。",
     )
-    require(manifest.get("validated_sha256") == digest(candidate), "no verified candidate for this input")
-    require(args.allow_validated, "use --allow-validated to emit a sample-validated candidate")
+    require(
+        manifest.get("validated_sha256") == digest(candidate),
+        "no verified candidate for this input",
+    )
+    require(
+        args.allow_validated,
+        "use --allow-validated to emit a sample-validated candidate",
+    )
     atomic("solver.cpp", candidate)
     return {"emitted": "solver.cpp", "semantic": "VALIDATED"}
 
@@ -265,14 +257,34 @@ def submit_candidate(args):
 def audit(args):
     manifest = read_json("manifest.json")
     check_current(args, manifest)
-    require(args.release and re.fullmatch(r"[a-f0-9]{40}", args.release), "provide a full release commit")
-    require(manifest["commit"] == args.release, "release differs from generator revision")
-    require(manifest["clean_release"], "generator sources differ from release")
-    require(generator_revision() == (args.release, True), "checkout differs from release")
+    require(
+        args.release and re.fullmatch(r"[a-f0-9]{40}", args.release),
+        "--release に Git コミットの 40 桁の ID を指定してください。",
+    )
+    require(
+        manifest["commit"] == args.release,
+        "生成に使ったコミットを確認できないか、指定された版と一致しません。",
+    )
+    require(manifest["clean_release"], "生成時のツールにコミットとの差分がありました。")
+    require(generator_revision() == (args.release, True), "現在のツールと指定されたコミットが一致しません。")
     code = Path("solver.cpp").read_bytes()
-    require(manifest.get("validated_sha256") == digest(code), "solver differs from verified output")
-    require(manifest["input_sha256"].encode() in code, "missing provenance")
-    return {"release": args.release, "artifact_hashes": "match", "scope": "local provenance only"}
+    require(
+        manifest.get("validated_sha256") == digest(code),
+        "solver.cpp が検証時のファイルと一致しません。",
+    )
+    require(
+        version_comment(args.release).encode() in code.splitlines(),
+        "提出コードに指定したコミットへのリンクがありません。",
+    )
+    require(
+        f"// 生成元 {REPOSITORY}".encode() in code.splitlines(), "提出コードに生成元の URL がありません。"
+    )
+    return {
+        "release": args.release,
+        "artifact_hashes": "match",
+        "scope": "local provenance only",
+        "repository": REPOSITORY,
+    }
 
 
 class Session:
@@ -302,7 +314,11 @@ class Session:
         self.events.touch()
 
     def log(self, stage, **data):
-        event = {"stage": stage, "elapsed": round(time.monotonic() - self.start, 4), **data}
+        event = {
+            "stage": stage,
+            "elapsed": round(time.monotonic() - self.start, 4),
+            **data,
+        }
         with self.events.open("a") as file:
             print(json.dumps(event, ensure_ascii=False), file=file)
         if not self.args.json and not self.args.no_progress:
@@ -438,7 +454,10 @@ class Session:
             raise Failure("InsufficientObservations", "no unused test input")
         # These are additional checks, not a replacement for random holdouts.
         structured = 0
-        for obj in boundaries(self.schema, self.args.seed):
+        for obj in chain(
+            literals(self.schema, self.args.source.read_text()),
+            boundaries(self.schema, self.args.seed),
+        ):
             text = self.schema.encode(obj)
             if text in seen:
                 continue
@@ -460,10 +479,11 @@ class Session:
             self.report["tests"]["profile"] = extra
         self.log("heldout", checked=count, seed=self.args.seed)
         self.current = None
-        if self.args.command == "learn":
+        if self.args.command == "derive":
             if self.schema.input_bytes() > self.args.memory:
                 raise Failure(
-                    "ProductionTooLarge", "production input generation exceeds driver memory budget"
+                    "ProductionTooLarge",
+                    "production input generation exceeds driver memory budget",
                 )
             start = time.monotonic()
             for pattern in (0, 1):
@@ -485,24 +505,42 @@ class Session:
             if old.get("input_sha256") != self.identity or old.get("validated_sha256") != digest(
                 Path("solver.cpp").read_bytes()
             ):
-                self.log("stale", warning="solver.cpp does not match the current source and schema")
+                self.log(
+                    "stale",
+                    warning="solver.cpp does not match the current source and schema",
+                )
         schema, meta = synchronize(args)
         self.schema = schema
         self.report.update(contract=schema.data, spec=meta)
         require(meta["input_sha256"] == self.identity, "input changed before sync")
         if schema.input_bytes(small=True) > args.memory:
-            raise Failure("ProductionTooLarge", "restrict oracle.small to fit generated inputs in memory")
+            raise Failure(
+                "ProductionTooLarge",
+                "restrict oracle.small to fit generated inputs in memory",
+            )
         args.oracle_limit = args.oracle_limit or schema.oracle.get("per_case_timeout_ms", 200) / 1000
         source = read_source(args, schema, meta)
+        if schema.function == "naive" and args.command == "derive" and (args.analyze or "&&" in source):
+            from layered import detect
+            from recursive_ir import analyze
+
+            original = strip_header(args.source.read_text())
+            args.recursion = analyze(schema, original)
+            args.layered = detect(schema, original)
         if schema.function == "step":
             self.report["assistance_level"] = "O2"
         tests = (
             []
             if args.command == "replay"
-            else samples(schema, args.samples or (Path("samples") if Path("samples").is_dir() else None))
+            else samples(
+                schema,
+                args.samples or (Path("samples") if Path("samples").is_dir() else None),
+            )
         )
         binary = self.compile(oracle_source(schema, source), "oracle")
         args.hints = source_hints(schema) if args.analyze and schema.function != "step" else {}
+        if getattr(args, "recursion", None):
+            args.hints.setdefault("flow", {})["recursive_calls"] = True
         if args.hints:
             self.report.update(assistance_level="O1", search_hints=args.hints)
             self.log("source", **args.hints)
@@ -511,17 +549,21 @@ class Session:
         self.oracle = Oracle(schema, binary, cache_id, self.budget, args.oracle_limit, args.memory)
         if meta["kind"] != "yaml" and not args.no_profile and args.command != "replay":
             self.report["profile"] = profile(schema, self.oracle, args, meta, binary_hash)
-            # Timing calls populate the cache, but their answers are not training
-            # data unless a learner explicitly queries the input.
+            # Timing probes populate the cache. Only explicit queries count as
+            # observations for inferring a rule.
             self.profiled = self.oracle.observed
             self.oracle.observed = set()
-            self.log("profile", ranges=schema.small, timeout_count=len(self.report["profile"]["timeouts"]))
+            self.log(
+                "profile",
+                ranges=schema.small,
+                timeout_count=len(self.report["profile"]["timeouts"]),
+            )
         if schema.kind == "vector" and schema.answer_size() * 64 > args.memory:
             raise Failure("ProductionTooLarge", "set @small for the output length")
         evidence = self.report["evidence"]
         tested = 0
         for obj, y in tests:
-            if args.command in ("learn", "stress", "test") and not schema.within_small(obj):
+            if args.command in ("derive", "stress", "test") and not schema.within_small(obj):
                 continue
             self.current = obj
             actual = self.oracle.ask(obj, fresh=True)
@@ -568,11 +610,17 @@ class Session:
                 # Do not report a successful solver replay for a rejected IR.
                 self.report["recorded_ir"] = case["actual"]
                 if not schema.same(observed, case["actual"]):
-                    raise Failure("VerificationFailed", "recorded IR prediction disagrees with oracle")
+                    raise Failure(
+                        "VerificationFailed",
+                        "recorded IR prediction disagrees with oracle",
+                    )
                 return
             if case["reason"].startswith("Solver"):
                 self.artifact = case.get("artifact", "candidate.cpp")
-                require(self.artifact in ("candidate.cpp", "solver.cpp"), "invalid replay target")
+                require(
+                    self.artifact in ("candidate.cpp", "solver.cpp"),
+                    "invalid replay target",
+                )
                 path = Path(self.artifact)
                 if case.get("artifact_sha256") != digest(path.read_bytes()):
                     self.log("replay", warning="rechecking with a modified artifact")
@@ -609,30 +657,38 @@ class Session:
         previous = {}
         for path in sorted(Path("counterexamples").glob("case-*.json")):
             case = read_json(path)
-            if case["source_hash"] != self.identity or case["reason"] not in ("SolverMismatch", "IRMismatch"):
+            if case["source_hash"] != self.identity or case["reason"] not in (
+                "SolverMismatch",
+                "IRMismatch",
+            ):
                 continue
             obj = schema.parse(case["input"])
             if schema.within_small(obj):
                 previous[schema.encode(obj)] = (obj, self.oracle.ask(obj, fresh=True))
         self.report["tests"]["previous_failures"] = len(previous)
-        cpp = self.learn(source, tests + list(previous.values()), revision if clean else None)
+        cpp = self.derive(source, tests + list(previous.values()), revision if clean else None)
         self.budget.remaining()
-        require(self.identity == project_hash(args), "source changed during learning")
+        require(self.identity == project_hash(args), "source changed during derivation")
         require(
             Path("candidate.cpp").read_text() == "// UNVERIFIED CANDIDATE\n" + cpp,
-            "candidate changed during learning",
+            "candidate changed during derivation",
         )
         evidence.update(
-            semantic="VALIDATED", numeric="TOLERANCE_TESTED" if schema.kind == "real" else "EXACT"
+            semantic="VALIDATED",
+            numeric="TOLERANCE_TESTED" if schema.kind == "real" else "EXACT",
         )
         if self.oracle.certificates:
             save(STATE / "certificates.json", self.oracle.certificates)
             evidence["proof_scope"] = ["Bellman equations on the recorded finite graphs only"]
             evidence["fixed_graphs_checked"] = len(self.oracle.certificates)
+        if clean:
+            require(
+                generator_revision() == (revision, True), "導出中に生成元のファイルまたは版が変わりました。"
+            )
         self.report["solver_sha256"] = digest(cpp)
         manifest = {
             "commit": revision,
-            "clean_release": clean and generator_revision() == (revision, True),
+            "clean_release": clean,
             "source_profile": self.report["assistance_level"],
             "templates": {
                 p.name: digest(p.read_bytes()) for p in sorted((ROOT / "cli").glob("*")) if p.is_file()
@@ -651,7 +707,7 @@ class Session:
         atomic("solver.cpp", cpp)
         self.log("validated", output="solver.cpp")
 
-    def learn(self, source, tests, revision):
+    def derive(self, source, tests, revision):
         schema, args = self.schema, self.args
         self.artifact = "candidate.cpp"
         rejected = set()
@@ -664,13 +720,14 @@ class Session:
             seen.update(self.oracle.observed)
             if digest(cpp) in rejected:
                 raise Failure("VerificationFailed", "already refuted this candidate")
-            if not cpp.startswith("// naive2dp:"):
-                header, rest = cpp.split("\n", 1)
-                code = header + "\n\n" + provenance(source, self.identity) + rest
-            else:
-                code = "// 入力仕様と愚直解の SHA-256: " + self.identity + "\n" + cpp
-            if revision:
-                code = f"// https://github.com/add-nine/naive2dp/tree/{revision}\n" + code
+            code = annotate(
+                cpp,
+                args.source.read_text(),
+                console.method_name(self.report.get("plan", {})),
+                revision,
+                embedded=self.report["spec"]["kind"] == "embedded",
+                function=schema.function,
+            )
             atomic(self.artifact, "// UNVERIFIED CANDIDATE\n" + code)
             self.binary = self.compile(code, "submission")
             try:
@@ -680,7 +737,7 @@ class Session:
                 if error.kind != "VerificationFailed" or model is None:
                     raise
                 case = read_json(self.report["counterexample"])
-                # Only model refutations are training observations. A compiler mismatch
+                # Only refutations of the rule can refine the next candidate. A compiler mismatch
                 # must stop here even when another program could fit these samples.
                 if case["reason"] != "IRMismatch":
                     raise
@@ -688,7 +745,10 @@ class Session:
                 tests.append((obj, case["expected"]))
                 rejected.add(digest(cpp))
                 self.report.setdefault("refinements", []).append(
-                    {"model": self.report.pop("model"), "counterexample": self.report.pop("counterexample")}
+                    {
+                        "model": self.report.pop("model"),
+                        "counterexample": self.report.pop("counterexample"),
+                    }
                 )
                 self.report.pop("plan", None)
                 self.report.pop("local_checks", None)
@@ -724,7 +784,7 @@ class Session:
         self.report["seconds"] = time.monotonic() - self.start
         self.report["synthesis_verification_seconds"] = self.budget.spent
         save(
-            "report.json" if self.args.command == "learn" else STATE / (self.args.command + ".json"),
+            "report.json" if self.args.command == "derive" else STATE / (self.args.command + ".json"),
             self.report,
         )
         self.args.counterexample = self.report.get("counterexample")
@@ -736,10 +796,12 @@ def dispatch(args):
         from process import check_tools
 
         check_tools()
+        revision, clean = generator_revision()
         return {
             "compiler": compiler_version(),
             "formatter": Path(toolchain()[1]).name,
-            "revision": version(),
+            "revision": revision,
+            "generator_clean": clean,
             "platform": sys.platform,
         }
     if args.command == "init":
@@ -749,10 +811,17 @@ def dispatch(args):
         if args.command == "naive":
             source = read_source(args, schema, meta)
             binary = build(oracle_source(schema, source, manual=True), "manual")
-            require(meta["input_sha256"] == project_hash(args), "input changed during compilation")
+            require(
+                meta["input_sha256"] == project_hash(args),
+                "input changed during compilation",
+            )
             binary.replace("naive")
             return {"executable": "naive", **meta}
-        return {"header": str(args.source.with_name("input.hpp")), "output": schema.output, **meta}
+        return {
+            "header": str(args.source.with_name("input.hpp")),
+            "output": schema.output,
+            **meta,
+        }
     if args.command == "schema":
         schema, _, _ = load(args)
         return schema.data
@@ -775,10 +844,15 @@ def dispatch(args):
             or not Path("solver.cpp").exists()
             or (data.get("solver_sha256") != digest(Path("solver.cpp").read_bytes()))
         )
+        if data.get("solver_sha256") and manifest.get("validated_sha256") == data["solver_sha256"]:
+            data["generator"] = {
+                "repository": REPOSITORY,
+                "revision": manifest.get("commit") if manifest.get("clean_release") else None,
+            }
         return data
     if args.command == "emit":
         return submit_candidate(args)
-    if args.command == "contest-audit":
+    if args.command == "check-source":
         return audit(args)
     session = Session(args)
     try:
@@ -786,7 +860,14 @@ def dispatch(args):
     except Failure as e:
         session.finish(e)
         raise
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, subprocess.SubprocessError) as e:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        OverflowError,
+        subprocess.SubprocessError,
+    ) as e:
         error = Failure("InvalidInput", str(e))
         session.finish(error)
         raise error from e

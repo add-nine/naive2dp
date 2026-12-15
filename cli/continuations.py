@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass
 
 from contract import Failure
+from project import oracle_header, oracle_value
 
 # Accept a deliberately small C++ fragment. Keep literal contents opaque, and
 # retain offsets so the compiler sees the original code up to the call site.
@@ -94,7 +95,10 @@ def frame(schema, source):
         width = schema.output.get("length")
         check(isinstance(width, str) and width in schema.fields and schema.output.get("offset") == 1)
         check(re.fullmatch(rf"(?:std : : )?vector < int > \( {arg} \. {width} \+ 1 \)", call[2]))
-        check(re.fullmatch(rf"Answer {acc} \( {arg} \. {width} \+ 1 \) ;", declarations))
+        output_type = (
+            rf"(?:Answer|(?:std : : )?vector < {NAME} >)" if "modulus" in schema.output else "Answer"
+        )
+        check(re.fullmatch(rf"{output_type} {acc} \( {arg} \. {width} \+ 1 \) ;", declarations))
         shape, seed = "row", ()
     else:
         types = params.split(" , ")
@@ -109,7 +113,7 @@ def frame(schema, source):
         stripped = re.sub(rf"\b{arg} \. {NAME} \[ {pos} \]", "", stripped)
         check(not re.search(rf"\b{arg}\b", stripped))
     elif shape == "count":
-        check(re.fullmatch(rf"(?:int|long long|Answer) {acc} = 0 ;", declarations))
+        check(re.fullmatch(rf"(?:{NAME}|long long) {acc} = 0 ;", declarations))
         # An alphabet size used in a hidden guard may invalidate extrapolation.
         loop = re.match(
             rf"for \( int ({NAME}) = 0 ; \1 < {arg} \. ({NAME}) ; (?:\+\+ \1|\1 \+\+) \)", stripped
@@ -124,6 +128,7 @@ def frame(schema, source):
 def probe_source(schema, f):
     # One fresh activation per request. The lambda's 'self' parameter is the
     # only point of intervention, so even short-circuit evaluation is observed.
+    acc = oracle_value(schema, f.acc)
     row = f.shape == "row"
     if row:
         width = schema.output["length"]
@@ -131,7 +136,7 @@ def probe_source(schema, f):
         child = "const vector<int>& n2_next"
         args, echo = "n2_q", "for(int v:n2_next) cout<<' '<<v;"
         check_width = "if(n2_q.size()!=n2_next.size()) exit(2);"
-        reward = f"for(auto v:{f.acc}) cout<<' '<<v;"
+        reward = f"for(auto v:{acc}) cout<<' '<<v;"
     else:
         variables = [f"n2_r{i}" for i in range(len(f.seed))]
         args = ",".join(variables)
@@ -139,7 +144,7 @@ def probe_source(schema, f):
         child = ", ".join("int " + v for v in variables)
         echo = "cout" + "".join("<<' '<<" + v for v in variables) + ";"
         check_width = ""
-        reward = f"cout<<' '<<{f.acc};"
+        reward = f"cout<<' '<<{acc};"
     invoke = f"{f.name}(n2_child,n2_pos,{args})"
     if f.shape == "truth":
         run = f"""
@@ -171,14 +176,14 @@ def probe_source(schema, f):
         cout<<" R"; {reward}
         """
     return (
-        schema.header()
+        oracle_header(schema)
         + f.prefix
         + f"""
     int n2_pos; cin>>n2_pos;
     {state}
     {run}
     cout<<'\\n';
-    return {{}};
+    return {f.acc or "false"};
 }}
 int main(){{
     ios::sync_with_stdio(false);
@@ -256,4 +261,58 @@ def discover(schema, source, oracle, args, log, compile_unit):
         ):
             raise
         log("continuations", declined=error.kind)
+        return None
+
+
+def recursive_model(schema, candidate, oracle, args, compile_unit, log, report):
+    """Validate a symbolic recurrence separately from its production schedule."""
+    import random
+    from dataclasses import asdict
+
+    from branching import Branching
+    from contract import Schema
+    from recurrence_graph import Observer
+    from subset import observations
+
+    try:
+        finite = isinstance(candidate, Branching)
+        model = candidate.close(oracle.budget) if finite else candidate
+        plan = model.plan(schema)
+        if plan.operations > args.max_operations or plan.peak_bytes > args.memory or plan.live_cells >= 2**31:
+            raise Failure("ProductionTooLarge", "recursion table exceeds production limits")
+        reference = model if finite else Observer(model, oracle, compile_unit)
+        training = schema
+        if not finite and model.eq.active != model.eq.keys:
+            # Full history tuples can grow factorially even when the compressed
+            # DP fits. Restrict only the auxiliary tracer. The submission is
+            # still compared directly to the original oracle on the full window.
+            _, lengths = model.eq.size(model.width)
+            limits = dict(schema.small)
+            for name in lengths:
+                lo, hi = schema.small_bounds(name)
+                limits[name] = [lo, max(lo, min(hi, 7 // len(lengths)))]
+            window = schema.domain.bounds.window(limits)
+            if window is not None:
+                training = Schema(schema.data)
+                training.small = window
+        rng = random.Random(args.seed ^ 0x90F3)
+        for i in range(4):
+            oracle.ask(training.draw(rng, i + 3, size=i + 2))
+        for x, y in observations(schema, oracle):
+            if training.within_small(x):
+                check(schema.same(reference.evaluate(x), y))
+        info = model.describe()
+        if not finite:
+            info["trace"] = {"calls": reference.requests, "expanded": reference.expanded}
+        if training is not schema:
+            report["training_ranges"] = training.small
+        report.update(assistance_level="O1", model=info, plan=asdict(plan))
+        log("recursion", **info)
+        return model.cpp(plan), reference
+    except (Unsupported, RecursionError):
+        return None
+    except Failure as error:
+        if error.kind != "CompileError" and not error.kind.startswith("Probe"):
+            raise
+        log("recursion", declined=error.kind)
         return None

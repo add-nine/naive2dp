@@ -36,6 +36,23 @@ def strip_header(source):
     return re.sub(r'^[ \t]*#[ \t]*include[ \t]*"input.hpp"[ \t]*$', "", source, flags=re.MULTILINE)
 
 
+def oracle_header(schema):
+    header = schema.header()
+    if "modulus" in schema.output:
+        header += (ROOT / "cli/modular.hpp").read_text()
+    return header
+
+
+def oracle_value(schema, expression):
+    if "modulus" in schema.output:
+        return f"n2dp_oracle::normalize<{schema.output['modulus']}>({expression})"
+    return expression
+
+
+def oracle_call(schema, arg="x"):
+    return oracle_value(schema, f"{schema.function}({arg})")
+
+
 def select(args):
     if args.spec:
         return "dsl", args.spec, None

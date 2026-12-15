@@ -287,6 +287,10 @@ class Schema:
             self.lengths.add(key)
             spec = self.fields[key]
             self.small.setdefault(key, [spec["min"], min(spec["max"], max(7, spec["min"]))])
+        if self.domain.bounds.order:
+            small = self.domain.bounds.window(self.small)
+            require(small is not None, "infeasible dependent bounds in oracle.small")
+            self.small = small
         timeout = self.oracle.get("per_case_timeout_ms", 200)
         require(0 < timeout <= 2147483647, "invalid oracle timeout")
 
@@ -516,7 +520,26 @@ class Schema:
     def draw(self, rng, trial, production=False, size=None):
         remaining = {}
 
+        def pick(ref, i, lo, hi, real=False):
+            if ref in self.lengths and size is not None:
+                return min(max(size, lo), hi)
+            if production and ref in self.fields:
+                return hi
+            if trial < 2:
+                return (lo, hi)[trial]
+            if trial == 2:
+                return (lo, hi)[i % 2]
+            if real:
+                return max(lo, min(hi, round(rng.uniform(lo, hi), 8)))
+            return rng.randint(lo, hi)
+
+        relations = self.domain.bounds
+        if relations.order:
+            choose = relations.draw({} if production else self.small, pick)
+
         def get(ref, spec, obj, i):
+            if relations.order and (key := ref.replace("$i", "*")) in relations.limits:
+                return choose(key, i)
             if ref in self.graphs:
                 from graphs import make_edges
 
@@ -563,17 +586,7 @@ class Schema:
                     return (chars * (n // len(chars) + 1))[:n]
                 return "".join(rng.choices(chars, k=n))
             lo, hi = bounds(spec, ref.replace("$i", "*"), {} if production else self.small)
-            if ref in self.lengths and size is not None:
-                return min(max(size, lo), hi)
-            if production and ref in self.fields:
-                return hi
-            if trial < 2:
-                return (lo, hi)[trial]
-            if trial == 2:
-                return (lo, hi)[i % 2]
-            if spec["type"] == "real":
-                return max(lo, min(hi, round(rng.uniform(lo, hi), 8)))
-            return rng.randint(lo, hi)
+            return pick(ref, i, lo, hi, spec["type"] == "real")
 
         return self.domain.construct(self._build(get), rng, trial, production)
 

@@ -143,7 +143,7 @@ class Budget {
 
     void check() const {
         if (std::chrono::steady_clock::now() - start >= options.time_limit) {
-            throw Limit("learning/verification time budget exhausted");
+            throw Limit("derivation/verification time budget exhausted");
         }
 #if defined(__APPLE__) || defined(__linux__)
         if ((checks++ & 63) == 0) {

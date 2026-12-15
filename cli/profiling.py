@@ -17,7 +17,9 @@ def axes(schema):
         lo, hi = schema.small_bounds(key)
         if lo < 0:
             continue
-        if key not in manual:
+        if key in manual:
+            hi = manual[key][1]
+        else:
             hi = item["max"]
             # Very short radix strings already represent large enumeration bounds.
             width = digit_width(schema, key)
@@ -40,6 +42,10 @@ def trials(schema, limits):
     last = None
     for size in sorted(set(steps)):
         ranges = dict(schema.small)
+        # Start again from explicit column limits when the length window grows.
+        for path, full in schema.domain.bounds.limits.items():
+            if path not in limits:
+                ranges[path] = manual.get(path, full)
         for key, (lo, hi) in limits.items():
             extent = min(size, 16) if key in schema.lengths else size
             ranges[key] = [lo, min(hi, max(lo, extent))]
@@ -58,7 +64,8 @@ def trials(schema, limits):
             if required > hi:
                 return
             ranges[key] = [lo, max(required, min(hi, max(lo, size)))]
-        if ranges != last:
+        ranges = schema.domain.bounds.window(ranges)
+        if ranges is not None and ranges != last:
             yield ranges
             last = ranges
 
@@ -90,7 +97,8 @@ def training_schemas(schema):
                 lo, hi = schema.small_bounds(ref)
                 if 0 <= lo <= 1 and hi > 8:
                     ranges[ref.replace("$i", "*")] = [lo, 8]
-        if ranges != schema.small:
+        ranges = schema.domain.bounds.window(ranges)
+        if ranges is not None and ranges != schema.small:
             narrow = Schema(schema.data)
             narrow.small = ranges
             yield narrow
@@ -117,8 +125,21 @@ def profile(schema, oracle, args, meta, binary_hash):
     # Materialize before varying schema.small: steps must all start from the contract.
     limits = dict(axes(schema))
     schedule = list(trials(schema, limits))
+    if candidate := getattr(args, "recursion", None):
+        caps = candidate.oracle_caps(schema)
+        report["recursion_caps"] = caps
+        windows = []
+        for ranges in schedule:
+            for ref, cap in caps.items():
+                lo, hi = ranges.get(ref, schema.small_bounds(ref.replace("*", "$i")))
+                ranges[ref] = [lo, max(lo, min(hi, cap))]
+            ranges = schema.domain.bounds.window(ranges)
+            if ranges is not None and (not windows or windows[-1] != ranges):
+                windows.append(ranges)
+        schedule = windows
     dependent = {s.get("edges") for s in schema.graphs.values()}
     dependent.update(r["target"] for r in schema.domain.constraints if r["kind"] == "column_sum")
+    dependent.update(schema.domain.bounds.scalars)
     scalar = limits.keys() - schema.lengths - dependent
     try:
         for trial_ranges in schedule:

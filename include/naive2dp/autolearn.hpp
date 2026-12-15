@@ -72,8 +72,28 @@ class SharedObservations {
     std::vector<const std::pair<const Input, F> *> history;
     std::function<F(const Input&)> naive;
 
+    // Keep the method tied to the selected candidate, even if several models pass validation.
+    template <class M>
+    static const char *scalar_method(const M& model) {
+        if constexpr (std::is_same_v<M, LinearWordModel<F>>) return model.dfa ? "dfa" : "word";
+        if constexpr (std::is_same_v<M, SegmentModel>) return "segment";
+        if constexpr (std::is_same_v<M, SubsequenceHistoryModel>) return "subsequence";
+        if constexpr (std::is_same_v<M, MaximumSubsequenceScore>) return "monotone";
+        if constexpr (std::is_same_v<M, SplitModel>) return "split";
+        if constexpr (std::is_same_v<M, RegisterModel<F>>) return "register";
+        if constexpr (std::is_same_v<M, NumericModel<F>>) return "numeric";
+        if constexpr (std::is_same_v<M, OrderedNumericModel<F>>) {
+            if (model.mode == OrderMode::Adjacent) return "adjacent";
+            if (model.mode == OrderMode::Endpoints) return "endpoints";
+            return "ordered";
+        }
+        if constexpr (std::is_same_v<M, TropicalWordModel> || std::is_same_v<M, TropicalNumericModel>) return "tropical";
+        return "";
+    }
+
     struct Candidate {
         std::string cpp, name;
+        const char *method;
         std::function<std::string(const Input&)> predict;
         ExecutionPlan plan;
         std::size_t checked;
@@ -102,7 +122,7 @@ class SharedObservations {
     void offer(const LearnResult<M>& r, std::string cpp, Evaluate predict, ExecutionPlan plan) {
         if (std::any_of(candidates.begin(), candidates.end(), [&](const auto& c) { return c.cpp == cpp; })) return;
         budget.retain(cpp.size() + sizeof(Candidate));
-        candidates.push_back({std::move(cpp), r.message,
+        candidates.push_back({std::move(cpp), r.message, scalar_method(*r.model),
                               [f = std::move(predict)](const Input& x) { return comparable_answer(f(x)); },
                               plan, history.size(), r.status == Status::Certified});
     }
@@ -110,6 +130,12 @@ class SharedObservations {
     template <class Draw>
     bool select(Draw draw, std::size_t maximum) {
         if (candidates.empty()) return false;
+        // A constant trace cannot distinguish the zero series from a rare event.
+        // Keep exhaustively checked candidates even on a singleton domain.
+        if (!history.empty() && maximum > horizon && std::all_of(history.begin(), history.end(), [&](const auto *e) { return e->second == history.front()->second; })) {
+            std::erase_if(candidates, [](const auto& c) { return !c.certified; });
+            if (candidates.empty()) return false;
+        }
         // A later learner may have discovered a new counterexample to an earlier one.
         std::erase_if(candidates, [&](const auto& c) {
             for (std::size_t i = c.checked; i < history.size(); ++i) {
@@ -152,7 +178,7 @@ class SharedObservations {
             if (rank(i) < rank(best)) best = i;
         if (std::getenv("NAIVE2DP_EXPLAIN")) {
             const auto& p = candidates[best].plan;
-            std::cerr << "n2dp-plan {\"operations\":" << p.total_operations() << ",\"live_cells\":" << p.live_cells
+            std::cerr << "n2dp-plan {\"scalar_method\":\"" << candidates[best].method << "\",\"operations\":" << p.total_operations() << ",\"live_cells\":" << p.live_cells
                       << ",\"peak_bytes\":" << p.storage_bytes() << ",\"variable_width\":" << (p.variable_width() ? "true" : "false") << "}\n";
             std::cerr << "採用: " << candidates[best].name << '\n';
         }
@@ -231,8 +257,27 @@ bool check_independent(Probe& probe, LearnResult<Model>& r, Sample sample, std::
     };
     if (auto counterexample = probe.known_mismatch(evaluate)) return reject(*counterexample);
     auto minimum = spec.minimum;
+    bool check_tail = false;
     if constexpr (std::is_same_v<Input, TextInput>) {
         minimum = logical_min(spec);
+        if constexpr (requires { r.model->prefixes; r.model->suffixes; }) {
+            // A fitted transition uses prefix + one letter + suffix. Reserve
+            // two further lengths for extrapolation when the domain is larger.
+            if (r.status != Status::Certified && spec.operation == TextOperation::Evaluate && logical_max(spec) > horizon && !r.model->prefixes.empty()) {
+                auto longest = [](const auto& words) {
+                    std::size_t n = 0;
+                    for (const auto& w : words) n = std::max(n, w.size());
+                    return n;
+                };
+                auto fitted = longest(r.model->prefixes) + 1 + longest(r.model->suffixes);
+                if (horizon < fitted + 2 || horizon <= minimum) {
+                    r.status = Status::NotFound;
+                    r.message = "遷移を復元した長さの先に、検査用の長さを 2 段階確保できません";
+                    return false;
+                }
+                check_tail = true;
+            }
+        }
     }
     std::mt19937_64 rng((probe.budget.options.seed ^ 0x6e61697665326470ULL) + probe.validation_round++);
     using Key = decltype(sample(horizon, 0, rng));
@@ -241,6 +286,7 @@ bool check_independent(Probe& probe, LearnResult<Model>& r, Sample sample, std::
     std::size_t fresh = 0;
     for (std::size_t trial = 0; trial < (r.status == Status::Certified ? 12 : 128); ++trial) {
         auto n = trial < 64 ? horizon : minimum + rng() % (horizon - minimum + 1);
+        if (check_tail && trial >= 32 && trial < 64) n = horizon - 1;
         auto input = sample(n, trial, rng);
         bool heldout = probe.fresh(input);
         const auto answer = probe.query(input);
@@ -291,7 +337,7 @@ bool try_problem(P& p, Probe& probe, Sample sample, const Input& spec, std::stri
 template <class Probe, class Sample>
 void profile(Probe& probe, Sample sample, std::size_t minimum, std::size_t maximum, std::size_t cap) {
     auto last = std::min({maximum, cap, probe.budget.options.auto_oracle_max_length});
-    if (minimum > last) throw Limit("有効な小入力が学習範囲にありません");
+    if (minimum > last) throw Limit("指定範囲に有効な小入力がありません");
     std::mt19937_64 rng(probe.budget.options.seed);
     // Reserve most of the budget for real observations. Probe growing, structured inputs first.
     for (std::size_t n = minimum; n <= last; ++n) {
@@ -475,9 +521,9 @@ inline SourceAnalysis source_analysis() {
     if (std::getenv("NAIVE2DP_EXPLAIN")) {
         if (hint == "equality") std::cerr << "愚直解の解析: 入力値の等値比較。値ごとの状態を先に試します\n";
         else if (hint == "order") std::cerr << "愚直解の解析: 入力値の大小比較。順序の遷移を先に試します\n";
-        else if (hint == "partition") std::cerr << "愚直解の解析: 定数との比較で値域を分割し、有限文字列として学習します\n";
+        else if (hint == "partition") std::cerr << "愚直解の解析: 定数との比較で値域を分割し、有限文字列の遷移を調べます\n";
         else if (hint == "numeric") std::cerr << "愚直解の解析: 入力値を数として使用。多項式遷移を先に試します\n";
-        else std::cerr << "愚直解の解析: 候補を絞れませんでした。入出力から学習します\n";
+        else std::cerr << "愚直解の解析: 候補を絞れませんでした。入出力から規則を推定します\n";
     }
     SourceAnalysis result;
     if (hint == "equality") result.use = SourceUse::Equality;
@@ -734,7 +780,7 @@ bool try_monotone(const ArrayInput& s, Probe& probe, Sample sample) {
             if (!check_independent(probe, r, sample, probe.horizon, s)) continue;
             r.options = probe.budget.options;
             r.seed = r.options.seed;
-            r.message = "learned a monotone subsequence optimum";
+            r.message = "derived a monotone subsequence optimum";
             r.statistics = probe.budget.stats;
             r.statistics.elapsed_seconds = probe.budget.elapsed();
             explain_result(r);
@@ -828,7 +874,7 @@ bool try_value_partition(const ArrayInput& s, const SourceAnalysis& source, Prob
             return r.model->evaluate(w);
         };
         if (check_independent(probe, r, sample, probe.horizon, s, evaluate)) {
-            r.message = "learned on " + std::to_string(cuts.size()) + " input classes from source comparisons";
+            r.message = "derived transitions for " + std::to_string(cuts.size()) + " input classes from source comparisons";
             r.statistics.oracle_calls = probe.budget.stats.oracle_calls;
             r.statistics.elapsed_seconds = probe.budget.elapsed();
             explain_result(r);

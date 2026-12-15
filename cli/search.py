@@ -22,7 +22,7 @@ from grouped_choices import infer_differences
 from history import infer_histories
 from indexed import grammar, layouts
 from interleave import infer_interleave
-from interval_split import infer_split
+from interval_split import infer_pairs_split, infer_split
 from lifting import grids, infer_boundary, infer_local_edits, infer_pairs, transforms
 from local_fold import infer_local
 from moments import infer_moments
@@ -37,6 +37,7 @@ from reductions import reductions
 from registers import infer_registers
 from renewal import infer_renewal
 from reroot import infer_reroot, probe_contexts
+from scalar_sequence import infer_sequence
 from scores import infer_scores, score_layout
 from segments import infer_segments
 from selection import infer_envelope
@@ -46,6 +47,7 @@ from subset import observations
 from subset_search import infer_subsets
 from support import hypotheses, infer_support
 from support import probes as assignment_probes
+from tree_factors import infer_factors
 from walks import infer_walks
 from weighted_history import infer_weighted
 
@@ -59,6 +61,24 @@ def training(schema, rng, hints):
         yield obj
         if schema.shifted:
             continue
+        # An off-by-one difference at the moving boundary is unlikely to
+        # surface if large parameter intervals are sampled independently.
+        bounds = schema.domain.bounds
+        for key in bounds.scalars:
+            if (
+                key not in bounds.parents
+                or key in schema.lengths
+                or schema.domain.structural
+                or schema.graphs
+            ):
+                continue
+            lo, hi = schema.small_bounds(key)
+            cap = bounds.upper(key, obj, hi)
+            for v in (cap, cap - 1):
+                if v >= lo and v != obj[key]:
+                    changed = {**obj, key: v}
+                    if schema.domain.legal(changed):
+                        yield changed
         for n, bound, cols in layouts(schema):
             lo, hi = schema.small_bounds(bound)
             for col in cols:
@@ -79,12 +99,14 @@ def search(schema, oracle, args, log, extra):
             return choose(schema, learned, args, log, set())
     if not schema.shifted:
         for infer in (
+            infer_factors,
             infer_chains,
             infer_paths,
             infer_frequencies,
             infer_moments,
             infer_interleave,
             infer_partitions,
+            infer_pairs_split,
             infer_split,
         ):
             if learned := infer(schema, oracle, args.seed, log):
@@ -96,6 +118,8 @@ def search(schema, oracle, args, log, extra):
         return choose(schema, learned, args, log, set())
     if schema.shifted:
         return None
+    if learned := infer_sequence(schema, oracle, log):
+        return choose(schema, learned, args, log, set())
     for infer in (infer_dictionary, infer_local_edits):
         if learned := infer(schema, oracle, args.seed, log):
             return choose(schema, learned, args, log, set())
@@ -217,6 +241,8 @@ def search_base(schema, oracle, args, log, extra):
         candidates = [m for m, y in zip(candidates, outputs) if schema.same(expected, y)]
     if not candidates:
         if schema.domain.constraints or schema.shifted:
+            if not schema.shifted and (learned := infer_envelope(schema, oracle, log)):
+                return choose(schema, learned, args, log, seen)
             return None
         candidates = infer_registers(schema, oracle, samples, args.seed, log)
     if not candidates:
@@ -251,7 +277,8 @@ def choose(schema, candidates, args, log, seen):
                 feasible.append((model, plan))
     if not feasible:
         raise Failure(
-            "ProductionTooLarge", "no consistent schedule within operation, numeric and memory bounds"
+            "ProductionTooLarge",
+            "no consistent schedule within operation, numeric and memory bounds",
         )
     model, plan = min(feasible, key=lambda pair: (pair[1].operations, pair[1].peak_bytes))
     log(

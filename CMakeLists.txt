@@ -13,7 +13,7 @@ NAIVE2DP_CLANG_FORMAT=${NAIVE2DP_CLANG_FORMAT}
 NAIVE2DP_BOOST_INCLUDE_DIRS=${boost_includes}
 ")
 
-# Compile the editable example through the same input reader as n2dp learn.
+# Compile the editable example through the same input reader as n2dp derive.
 add_custom_target(naive ALL
   COMMAND "${CMAKE_COMMAND}" -E env
     "N2DP_TOOLCHAIN=${settings}"
@@ -32,8 +32,14 @@ install(DIRECTORY third_party/ac-library/atcoder DESTINATION ${datadir}/third_pa
 install(FILES third_party/ac-library/LICENSE DESTINATION ${datadir}/third_party/ac-library)
 install(FILES docs/getting-started.md docs/input.md docs/capabilities.md
   docs/algorithms.md docs/limitations.md DESTINATION ${datadir}/docs)
-foreach(example knapsack range-updates)
+foreach(example knapsack range-updates derangements rolling)
   install(FILES examples/${example}/problem.cpp DESTINATION ${datadir}/examples/${example})
   install(FILES examples/${example}/samples/01.in examples/${example}/samples/01.out
     DESTINATION ${datadir}/examples/${example}/samples)
 endforeach()
+
+# Carry the revision only when the installed generator matches the checkout.
+install(CODE "
+  execute_process(
+    COMMAND python3 \"${CMAKE_CURRENT_SOURCE_DIR}/cli/provenance.py\" \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${datadir}\"
+    COMMAND_ERROR_IS_FATAL ANY)")

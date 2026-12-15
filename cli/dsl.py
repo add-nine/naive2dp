@@ -4,8 +4,10 @@ import ast
 import json
 import math
 import re
+from itertools import pairwise
 
 from contract import Failure
+from inequalities import Inequalities
 from templates import array
 
 NAME = r"[A-Za-z][A-Za-z0-9_]*"
@@ -39,7 +41,8 @@ def embedded(source, path):
             if marker:
                 if end < 0:
                     raise Failure(
-                        "InvalidSyntax", f"{path}:{source.count(chr(10), 0, i) + 1}:1: close the n2dp comment"
+                        "InvalidSyntax",
+                        f"{path}:{source.count(chr(10), 0, i) + 1}:1: close the n2dp comment",
                     )
                 start = i + marker.end()
                 blocks.append((source[start:end], source.count("\n", 0, start)))
@@ -103,11 +106,60 @@ def number(expr, real=False):
     return read(ast.parse(expr.replace("^", "**"), mode="eval").body)
 
 
+def polynomial(expr, resolve):
+    """Parse one named integer and constants. Only a final division is allowed."""
+    if len(expr) > 256 or "**" in expr or not re.fullmatch(r"[\w+*/^().\s\[\]-]+", expr):
+        raise ValueError("invalid bound expression")
+    names = set()
+
+    def variable(match):
+        key, spec = resolve(match[0])
+        if spec["type"] not in ("auto", "int", "int64"):
+            raise ValueError("variable bounds require integers")
+        names.add(key)
+        return "x"
+
+    expr = re.sub(rf"{NAME}(?:\[i\])?(?:\.{NAME})?", variable, expr)
+    if len(names) != 1:
+        raise ValueError("use one integer variable per bound expression")
+    root = ast.parse(expr.replace("^", "**"), mode="eval").body
+    divisor = 1
+    if isinstance(root, ast.BinOp) and isinstance(root.op, ast.Div):
+        divisor = number(ast.unparse(root.right))
+        if divisor <= 0:
+            raise ValueError("expected a positive divisor")
+        root = root.left
+
+    def read(node):
+        if isinstance(node, ast.Name) and node.id == "x":
+            return 0, 1, 0
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return 0, 0, node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            return tuple((-v if isinstance(node.op, ast.USub) else v) for v in read(node.operand))
+        if isinstance(node, ast.BinOp):
+            a, b, c = read(node.left)
+            d, e, f = read(node.right)
+            if isinstance(node.op, ast.Add):
+                return a + d, b + e, c + f
+            if isinstance(node.op, ast.Sub):
+                return a - d, b - e, c - f
+            if isinstance(node.op, ast.Pow) and not a and (d, e, f) == (0, 0, 2):
+                return b * b, 2 * b * c, c * c
+            if isinstance(node.op, ast.Mult) and not (a * d or a * e + b * d):
+                return a * f + b * e + c * d, b * f + c * e, c * f
+        raise ValueError("expected a linear or quadratic bound")
+
+    return names.pop(), (*read(root), divisor)
+
+
 def output(text):
     if text in ("int", "int64", "bool"):
         return {"type": text}
     if text == "bool yesno":
         return {"type": "bool", "labels": ["No", "Yes"]}
+    if m := re.fullmatch(r"bool\s+([\w-]+)\s+([\w-]+)", text):
+        return {"type": "bool", "labels": list(m.groups())}
     if m := re.fullmatch(r"mod\s+(.+)", text):
         return {"type": "modular", "modulus": number(m[1])}
     if m := re.fullmatch(r"real\s+abs=(\S+)\s+rel=(\S+)", text):
@@ -138,6 +190,7 @@ def parse(text, path="input.n2dp", offset=0):
     origin = {}
     dependencies = []
     words = {}
+    pending_small = []
     oracle = {"small": {}}
     out = None
     restricted = False
@@ -161,6 +214,11 @@ def parse(text, path="input.n2dp", offset=0):
 
     def resolve(key):
         key = key.strip()
+        if "[i]" in key:
+            ref, spec = resolve(key.replace("[i]", "", 1))
+            if "[*]" not in ref or key != ref.replace("[*]", "[i]"):
+                fail("InvalidBounds", f"expected an array at {key}")
+            return ref, spec
         if key in names:
             return names[key]
         choices = [value for attr, value in names.items() if attr.endswith("." + key)]
@@ -177,17 +235,45 @@ def parse(text, path="input.n2dp", offset=0):
         fields[key] = spec
         register(key, key, spec)
 
-    def interval(spec, lo, hi):
+    def limit(spec, side, value):
         if spec["type"] not in ("auto", "int", "int64", "real"):
             fail("InvalidBounds", "expected a numeric field")
-        spec["min"] = max(lo, spec.get("min", lo))
-        spec["max"] = min(hi, spec.get("max", hi))
-        if spec["min"] > spec["max"]:
+        spec[side] = (max if side == "min" else min)(value, spec.get(side, value))
+        if "min" in spec and "max" in spec and spec["min"] > spec["max"]:
             fail("InvalidBounds", "empty range")
+
+    def inequality(left, right):
+        # Preserve literal bounds on real numbers and len(S).
+        for literal, field, side in ((left, right, "min"), (right, left, "max")):
+            if re.fullmatch(r"[0-9+*^().\sEe-]+", literal) and re.search(r"\d", literal):
+                try:
+                    value = number(literal, True)
+                except ValueError:
+                    continue
+                _, spec = resolve(field)
+                if type(value) is float and spec["type"] != "real":
+                    fail("InvalidBounds", "integer bounds must be integral")
+                limit(spec, side, value)
+                return
+        x, (p, q, r, s) = polynomial(left, resolve)
+        y, (a, b, c, d) = polynomial(right, resolve)
+        if (p, q, s) != (0, 1, 1) or x == cases or y == cases:
+            fail(
+                "InvalidBounds",
+                "use an integer field, optionally with an offset, on the left",
+            )
+        rule = {"kind": "bound", "left": x, "right": y}
+        if (a, b, c - r * d, d) != (0, 1, 0, 1):
+            rule["coeff"] = [a, b, c - r * d, d]
+        dependencies.append(rule)
 
     for line, raw in enumerate(text.splitlines(), 1 + offset):
         column = len(raw) - len(raw.lstrip()) + 1
-        s = re.sub(r'"(?:[^"\\]|\\.)*"|#.*', lambda m: "" if m[0].startswith("#") else m[0], raw).strip()
+        s = re.sub(
+            r'"(?:[^"\\]|\\.)*"|#.*',
+            lambda m: "" if m[0].startswith("#") else m[0],
+            raw,
+        ).strip()
         if not s:
             continue
         try:
@@ -210,13 +296,16 @@ def parse(text, path="input.n2dp", offset=0):
                 oracle["per_case_timeout_ms"] = int(m[1]) * (1 if m[2] == "ms" else 1000)
             elif m := re.fullmatch(r"@small\s+(\S+)\s*(?:<=\s*(.+)|in\s+(.+)\.\.(.+))", s):
                 ref, spec = resolve(m[1])
-                if "min" not in spec:
-                    fail("MissingBounds", "place @small after full bounds")
-                lo, hi = (spec["min"], number(m[2])) if m[2] else (number(m[3]), number(m[4]))
-                if not spec["min"] <= lo <= hi <= spec["max"]:
-                    fail("InvalidBounds", f"@small outside {ref}")
-                old = oracle["small"].get(ref, [lo, hi])
-                oracle["small"][ref] = [max(old[0], lo), min(old[1], hi)]
+                pending_small.append(
+                    (
+                        ref,
+                        spec,
+                        None if m[2] else number(m[3]),
+                        number(m[2] or m[4]),
+                        line,
+                        column,
+                    )
+                )
             elif m := re.fullmatch(
                 r"@exists\s+(\w+)\s*:\s*permutation\[(\w+)\]\s+where\s+"
                 r"\1\[(\w+)\.(\w+)\]\s*([-+^])\s*\1\[\3\.(\w+)\]\s*=\s*\3\.(\w+)",
@@ -235,9 +324,15 @@ def parse(text, path="input.n2dp", offset=0):
                     }
                 )
             elif m := re.fullmatch(r"distinct\((\w+)\.(\w+),\s*\1\.(\w+)\)", s):
-                rule = next((d for d in dependencies if d["kind"] == "witness" and d["array"] == m[1]), None)
+                rule = next(
+                    (d for d in dependencies if d["kind"] == "witness" and d["array"] == m[1]),
+                    None,
+                )
                 if rule is None or {m[2], m[3]} != {rule["left"], rule["right"]}:
-                    fail("InvalidSyntax", "place distinct on both endpoints after the permutation equation")
+                    fail(
+                        "InvalidSyntax",
+                        "place distinct on both endpoints after the permutation equation",
+                    )
                 rule["distinct"] = True
             elif m := re.fullmatch(r"tree\((\w+)\.(\w+),\s*\1\.(\w+)\)", s):
                 dependencies.append({"kind": "edge_tree", "array": m[1], "left": m[2], "right": m[3]})
@@ -253,7 +348,8 @@ def parse(text, path="input.n2dp", offset=0):
                 terms = [resolve(key)[0].partition("[*].") for key in m[1].split("+")]
                 if len({t[0] for t in terms}) != 1 or not all(t[1] for t in terms):
                     fail(
-                        "InvalidSyntax", "use columns from one record array, e.g. sum(items.a + items.b) = M"
+                        "InvalidSyntax",
+                        "use columns from one record array, e.g. sum(items.a + items.b) = M",
                     )
                 dependencies.append(
                     {
@@ -263,8 +359,31 @@ def parse(text, path="input.n2dp", offset=0):
                         "target": length(m[2]),
                     }
                 )
+            elif m := re.fullmatch(r"sum\((\w+\.\w+)\)\s*<=\s*(.+)", s):
+                key, sep, member = resolve(m[1])[0].partition("[*].")
+                if not sep:
+                    fail("InvalidBounds", "expected a record column")
+                dependencies.append(
+                    {
+                        "kind": "column_cap",
+                        "array": key,
+                        "members": [member],
+                        "max": number(m[2]),
+                    }
+                )
+            elif m := re.fullmatch(r"([a-zA-Z]\w*)\s*\*\s*([a-zA-Z]\w*)\s*<=\s*(.+)", s):
+                dependencies.append(
+                    {
+                        "kind": "product_bound",
+                        "terms": [length(m[1]), length(m[2])],
+                        "max": number(m[3]),
+                    }
+                )
             elif m := re.fullmatch(r"sum\((\w+)\)\s*<=\s*(.+)", s):
                 dependencies.append({"kind": "sum", "field": m[1], "max": number(m[2])})
+            elif m := re.fullmatch(r"([A-Za-z]\w*(?:\s*\+\s*[A-Za-z]\w*)+)\s*<=\s*(.+)", s):
+                terms = [resolve(key)[0] for key in m[1].split("+")]
+                dependencies.append({"kind": "sum_bound", "terms": terms, "max": number(m[2])})
             elif m := re.fullmatch(r"(\S+)\s+in\s+(.+)", s):
                 _, spec = resolve(m[1])
                 alphabet = json.loads(m[2])
@@ -274,12 +393,16 @@ def parse(text, path="input.n2dp", offset=0):
                     dict.fromkeys(c for c in alphabet if c in spec.get("alphabet", alphabet))
                 )
             elif "<=" in s:
-                lo, keys, hi = s.split("<=")
-                for key in keys.split(","):
-                    _, spec = resolve(key)
-                    interval(spec, number(lo, spec["type"] == "real"), number(hi, spec["type"] == "real"))
+                parts = [part.strip().split(",") for part in s.split("<=")]
+                for first, second in pairwise(parts):
+                    for left in first:
+                        for right in second:
+                            inequality(left.strip(), right.strip())
             elif restricted:
-                fail("InvalidSyntax", "put declarations before constraints, check the directive")
+                fail(
+                    "InvalidSyntax",
+                    "put declarations before constraints, check the directive",
+                )
             elif m := re.fullmatch(r"(\w+)\[(\w+)([+-]\d+)?\]\s*:\s*\(([^()]+)\)", s):
                 key, n = m[1], length(m[2])
                 name_ok(key, fields)
@@ -304,7 +427,11 @@ def parse(text, path="input.n2dp", offset=0):
                 name_ok(key, fields)
                 args = [x.strip() for x in m[3].split(",")]
                 base = 1
-                if args[-1] in ("base=0", "base=1") and kind in ("tree", "dag", "permutation"):
+                if args[-1] in ("base=0", "base=1") and kind in (
+                    "tree",
+                    "dag",
+                    "permutation",
+                ):
                     base = int(args.pop()[-1])
                 if len(args) != (2 if kind in ("grid", "dag") else 1):
                     fail("InvalidSyntax", f"wrong dimensions for {key}")
@@ -366,6 +493,27 @@ def parse(text, path="input.n2dp", offset=0):
             fail("InvalidSyntax", str(error))
     if not fields:
         fail("InvalidSyntax", "declare input fields")
+    if any(rule["kind"] in ("bound", "sum_bound", "product_bound") for rule in dependencies):
+        specs = dict(names.values())
+        try:
+            ranges = Inequalities(dependencies, specs, fields).narrow({})
+        except Failure as error:
+            fail("InvalidBounds", str(error))
+        if ranges is None:
+            fail("InvalidBounds", "infeasible dependent bounds")
+        for ref, (lo, hi) in ranges.items():
+            if lo is None or hi is None:
+                fail("MissingBounds", f"add lower and upper bounds for {ref}")
+            specs[ref].update(min=lo, max=hi)
+    for ref, spec, lo, hi, line, column in pending_small:
+        if "min" not in spec or "max" not in spec:
+            fail("MissingBounds", "place @small after full bounds")
+        if lo is None:
+            lo = spec["min"]
+        if not spec["min"] <= lo <= hi <= spec["max"]:
+            fail("InvalidBounds", f"@small outside {ref}")
+        old = oracle["small"].get(ref, [lo, hi])
+        oracle["small"][ref] = [max(old[0], lo), min(old[1], hi)]
     for rule in dependencies:
         if rule["kind"] == "permutation":
             spec = fields[rule["array"]]
@@ -379,7 +527,7 @@ def parse(text, path="input.n2dp", offset=0):
             if not spec.get("alphabet"):
                 fail("MissingBounds", f'add {ref} in "..."')
             continue
-        if "min" not in spec:
+        if "min" not in spec or "max" not in spec:
             fail("MissingBounds", f"add lower and upper bounds for {ref}")
         if spec["type"] == "real":
             continue

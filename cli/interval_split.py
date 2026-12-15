@@ -72,10 +72,20 @@ class Split:
         ops = n * (n + 1) * (n + 2) // 6
         if self.guard:
             yield Plan(
-                "interval-direct", "O(N³ (M+1))", cells + (3 + m) * ops, cells, 4 * cells + 128 * n, "modint"
+                "interval-direct",
+                "O(N³ (M+1))",
+                cells + (3 + m) * ops,
+                cells,
+                4 * cells + 128 * n,
+                "modint",
             )
         yield Plan(
-            "interval-product", "O(N³ + M)", cells + 5 * ops + 3 * m, cells, 4 * cells + 128 * n, "modint"
+            "interval-product",
+            "O(N³ + M)",
+            cells + 5 * ops + 3 * m,
+            cells,
+            4 * cells + 128 * n,
+            "modint",
         )
 
     def cpp(self, plan):
@@ -176,3 +186,146 @@ def infer_split(schema, oracle, seed, log):
         Split(n, field, mod, s, guard=p) for p in permutations(c.attr for c in cols) for s in (True, False)
     ]
     return identify(schema, oracle, models, samples(schema, seed, 64), log)
+
+
+@dataclass(frozen=True)
+class PairSplit:
+    """A first pair encloses a complete interval. Its right sibling is independent."""
+
+    length: str
+    field: str
+    left: str
+    right: str
+    shuffle: bool
+    mod: int
+
+    def describe(self):
+        return dict(topology="paired interval split", **asdict(self))
+
+    def evaluate(self, x):
+        # Expand the two children around each possible partner, counting
+        # interleavings only when the observed operation is order-sensitive.
+        weights = {}
+        for rec in x[self.field]:
+            key = rec[self.left] - 1, rec[self.right] - 1
+            weights[key] = weights.get(key, 0) + 1
+
+        @cache
+        def solve(i, pairs):
+            if not pairs:
+                return 1
+            total = 0
+            for a in range(pairs):
+                j = i + 2 * a + 1
+                if (i, j) in weights:
+                    total += (
+                        weights[i, j]
+                        * solve(i + 1, a)
+                        * solve(j + 1, pairs - a - 1)
+                        * (comb(pairs, a + 1) if self.shuffle else 1)
+                    )
+            return total % self.mod
+
+        return solve(0, x[self.length])
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+        m = s.fields[s.fields[self.field]["length"]]["max"]
+        size = (2 * n + 1) ** 2
+        if size < 2**30:
+            yield Plan(
+                "paired-interval",
+                "O(N³ + M)",
+                4 * n**3 + 3 * size + m,
+                3 * size,
+                s.input_bytes() + 32 * size,
+                "modular",
+            )
+
+    def cpp(self, plan):
+        factor = "*ways[p][a+1]" if self.shuffle else ""
+        counts = (
+            """
+        // 内側の操作と外側の操作を並べる位置を選ぶ。
+        vector ways(n+1,vector<long long>(n+1));
+        ways[0][0]=1;
+        for(int i=1;i<=n;++i){
+            ways[i][0]=1;
+            for(int j=1;j<=i;++j)ways[i][j]=(ways[i-1][j]+ways[i-1][j-1])%mod;
+        }
+        """
+            if self.shuffle
+            else ""
+        )
+        return f"""
+        Answer solve(const Input& x){{
+            int n=x.{self.length};
+            constexpr long long mod={self.mod};
+            vector weight(2*n,vector<int>(2*n));
+            for(auto e:x.{self.field})++weight[e.{self.left}-1][e.{self.right}-1];
+            {counts}
+            // 左端の相手を固定し、その内側と右側を独立に計算する。
+            vector dp(2*n+1,vector<long long>(n+1));
+            for(auto& row:dp)row[0]=1;
+            for(int p=1;p<=n;++p)for(int i=0;i+2*p<=2*n;++i){{
+                for(int a=0;a<p;++a){{
+                    int j=i+2*a+1;
+                    long long v=dp[i+1][a]*dp[j+1][p-a-1]%mod;
+                    dp[i][p]=(dp[i][p]+v*weight[i][j]%mod{factor})%mod;
+                }}
+            }}
+            return dp[0][n];
+        }}
+        """
+
+
+def infer_pairs_split(schema, oracle, seed, log):
+    if schema.kind != "modular" or len(schema.fields) != 3 or len(schema.lengths) != 1:
+        return []
+    cols = columns(schema)
+    if len(cols) != 2 or not all(c.attr and c.minimum >= 1 for c in cols):
+        return []
+    (m,) = schema.lengths
+    array = cols[0].array
+    if cols[1].array != array:
+        return []
+    (n,) = set(schema.fields) - {array, m}
+    if schema.fields[n]["type"] != "int" or schema.fields[n]["min"] < 1:
+        return []
+    if not 2 <= schema.small_bounds(n)[1] <= 12 or schema.small_bounds(m)[1] > 64:
+        return []
+    for c in cols:
+        if not any(
+            r
+            == {
+                "kind": "bound",
+                "left": array + "[*]." + c.attr,
+                "right": n,
+                "coeff": [0, 2, 0, 1],
+            }
+            for r in schema.domain.constraints
+        ):
+            return []
+    models = [
+        PairSplit(n, array, a, b, shuffle, schema.output["modulus"])
+        for a, b in permutations(c.attr for c in cols)
+        for shuffle in (True, False)
+    ]
+
+    def contexts():
+        rng = Random(seed ^ 0x52D)
+        # Avoid a corpus of empty supports. Both nested and disjoint
+        # pairs are necessary to distinguish the two composition laws.
+        for count in range(2, min(6, schema.small_bounds(n)[1]) + 1):
+            for nested, reverse in product((False, True), repeat=2):
+                a, b = (c.attr for c in cols)
+                if reverse:
+                    a, b = b, a
+                edges = [(i + 1, 2 * count - i) if nested else (2 * i + 1, 2 * i + 2) for i in range(count)]
+                x = {n: count, m: count, array: [{a: u, b: v} for u, v in edges]}
+                if schema.within_small(x) and schema.domain.legal(x):
+                    yield x
+        for trial in range(16):
+            yield schema.draw(rng, trial + 2)
+
+    return identify(schema, oracle, models, contexts(), log)

@@ -261,14 +261,14 @@ bool equivalent_registers(const RegisterModel<F>& a, const RegisterModel<F>& b) 
 
 template <class F>
 LearnResult<RegisterModel<F>> learn_registers(const NumericProblem<F>& p, const Options& options = {}) {
-    static_assert(is_field<F>, "register learning requires a field");
+    static_assert(is_field<F>, "register inference requires a field");
     LearnResult<RegisterModel<F>> result;
     detail::Budget budget(options);
     try {
         detail::NumericSession<F> session(p, budget);
         auto horizon = std::min(p.oracle_max_length, p.max_length.value_or(p.oracle_max_length));
         if (horizon < 4 || Integer(p.maximum) - p.minimum + 1 < horizon)
-            throw detail::Limit("register learning needs room for fresh values");
+            throw detail::Limit("register inference needs room for fresh values");
         auto query = [&](NumericWord w, bool reversed = false) {
             for (auto& x : w) x = reversed ? p.maximum - x : p.minimum + x;
             return session.query(w);
@@ -325,7 +325,7 @@ LearnResult<RegisterModel<F>> learn_registers(const NumericProblem<F>& p, const 
                 result.status = report.complete_domain ? Status::Certified : Status::Validated;
                 result.model = std::move(model);
                 result.assumptions.push_back("only equality of input values determines the result");
-                result.message = "learned global and per-value register states";
+                result.message = "derived global and per-value register states";
                 budget.stats.states = result.model->dimension();
                 budget.stats.nonzeros = result.model->nonzeros();
                 detail::finish(result, budget);
@@ -373,7 +373,7 @@ inline LearnResult<RegisterModel<Integer>> learn_registers(const NumericProblem<
             std::vector<Integer> y;
             for (const auto& v : x) {
                 auto a = detail::to_integer(v);
-                if (!a) throw detail::Limit("the learned register basis has fractional coefficients");
+                if (!a) throw detail::Limit("the computed register basis has fractional coefficients");
                 y.push_back(std::move(*a));
             }
             return y;

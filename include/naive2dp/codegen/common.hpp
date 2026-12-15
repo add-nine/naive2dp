@@ -52,7 +52,7 @@ struct EmbeddedScalars {
 
     void emit(std::ostream& out, bool runtime_modulus = false,
               std::optional<std::uint64_t> output_modulus = {}) const {
-        out << "// 学習済みの係数を保存し、評価時に参照する\n";
+        out << "// 遷移や初期値に使う係数をまとめる\n";
         bool literal = constexpr_scalar<F>(runtime_modulus, output_modulus);
         bool text = !literal && !prime_scalar<F>;
         if (text) {
@@ -117,21 +117,27 @@ std::string result_comment(const LearnResult<Model>& r) {
 }
 
 template <class Model>
-std::string provenance_comment(const LearnResult<Model>& r, bool learned = true) {
-    std::ostringstream out;
-    out << (learned ? "// 愚直解をもとに代数的な推定を行い、dp を自動で生成します。\n"
-                    : "// 愚直解の探索と集計を等価な DP に変換します。\n");
-    out << "// 全工程がルールベースのアルゴリズムによって行われています。\n"
-           "// 共通の補助関数などは naive2dp の生成テンプレートに由来します。\n";
-#ifdef NAIVE2DP_SOURCE_URL
-    out << "// 詳細: " NAIVE2DP_SOURCE_URL "\n";
+std::string provenance_comment(const LearnResult<Model>& r, bool infer = true) {
+#ifdef NAIVE2DP_CLI_PROVENANCE
+    // The CLI annotates the final translation unit with the original problem file.
+    return {};
 #else
-    out << "// 詳細: https://github.com/add-nine/naive2dp\n";
+    std::ostringstream out;
+#ifdef NAIVE2DP_SOURCE_URL
+    constexpr auto url = NAIVE2DP_SOURCE_URL;
+#else
+    constexpr auto url = "https://github.com/add-nine/naive2dp";
 #endif
+    out << "// 生成元 " << url << '\n';
+#ifdef NAIVE2DP_SOURCE_REVISION
+    out << "// 使用した版 " << url << "/tree/" NAIVE2DP_SOURCE_REVISION "\n";
+#endif
+    out << (infer ? "// naive2dp は、ルールベースのアルゴリズムを用いて DP を導出し、C++ のコードを出力します。\n"
+                  : "// naive2dp は、指定された計算をルールベースのアルゴリズムで DP に変換します。\n");
     if (r.options.oracle_source.empty()) {
-        out << "// 愚直コードは未登録（Options::oracle_source で指定可能）\n";
+        out << "// 導出元のコードは未指定です。\n";
     } else {
-        out << "// 生成に使用したコード\n";
+        out << "// 導出に用いたコード\n";
         std::istringstream source(r.options.oracle_source);
         for (std::string line; std::getline(source, line);) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -142,6 +148,7 @@ std::string provenance_comment(const LearnResult<Model>& r, bool learned = true)
         out << "//\n";
     }
     return out.str();
+#endif
 }
 
 } // namespace naive2dp::detail

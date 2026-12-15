@@ -159,7 +159,8 @@ def infer_envelope(schema, oracle, log):
     if (
         not layout
         or schema.kind not in ("int", "int64")
-        or schema.domain.constraints
+        or schema.domain.structural
+        or schema.domain.bounds.rows
         or len(layout.parameters) != 1
         or len(layout.fields) > 4
     ):
@@ -171,6 +172,8 @@ def infer_envelope(schema, oracle, log):
         low, high = schema.small_bounds(name)
         if low > 1 or high < 3:
             return []
+    if any(not schema.domain.legal({layout.length: i, k: i}) for i in (1, 2, 3)):
+        return []
     anchors = []
     for field in layout.fields:
         low, high = schema.small_bounds(ref(field))

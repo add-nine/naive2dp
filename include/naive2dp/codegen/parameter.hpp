@@ -23,7 +23,7 @@ std::string emit_cpp(const LearnResult<ParametricWordModel<F>>& r, const Paramet
             out << "}\n";
         }
         out << (detail::constexpr_scalar<F>() ? "constexpr " : "")
-            << "V evaluate(std::string_view word,long long p){\n// パラメータに対応する事前学習済みモデルを選ぶ\nswitch(p){";
+            << "V evaluate(std::string_view word,long long p){\n// パラメータの値に対応する遷移表を選ぶ\nswitch(p){";
         id = 0;
         for (const auto& [value, model] : m.specializations) {
             (void)model;

@@ -1,6 +1,5 @@
-"""Bridge the C++ generating-function learner into the indexed plan search."""
+"""Bridge the C++ generating-function solver into the indexed plan search."""
 
-import json
 import math
 import os
 from dataclasses import dataclass
@@ -8,6 +7,7 @@ from dataclasses import dataclass
 from contract import Failure, require
 from indexed import Plan, layouts
 from process import ROOT, STATE, execute, toolchain
+from project import oracle_call, oracle_header
 
 
 @dataclass(frozen=True)
@@ -80,12 +80,7 @@ class Kernel:
 
 
 def indexed_portfolio(schema, source, args, oracle, compile_unit, log, report):
-    if (
-        schema.domain.constraints
-        or schema.domain.cases
-        or schema.kind != "modular"
-        or len(schema.fields) != 3
-    ):
+    if schema.domain.structural or schema.domain.cases or schema.kind != "modular" or len(schema.fields) != 3:
         return []
     modulus = schema.output["modulus"]
     if any(modulus % d == 0 for d in range(2, math.isqrt(modulus) + 1)):
@@ -105,12 +100,27 @@ def indexed_portfolio(schema, source, args, oracle, compile_unit, log, report):
     start, end = schema.small_bounds(k)
     if low > 8 or end > 512:
         return []
+    horizon = min(high, max(low, 5))
+    limits = ""
+    bounds = schema.domain.bounds
+    if bounds.order:
+        if any(edge.right != n for edges in bounds.parents.values() for edge in edges):
+            return []
+        rows = []
+        for size in range(horizon + 1):
+            weight = bounds.upper(a + "[*]", {n: size}, maximum) if size else minimum
+            index = bounds.upper(k, {n: size}, end)
+            if size >= low and (weight < minimum or index < start):
+                return []
+            rows.append(f"{{{max(weight, minimum)}LL,{max(index, start)}}}")
+        limits = "p.oracle_limits={" + ",".join(rows) + "};"
     adapter = (
-        schema.header()
+        oracle_header(schema)
         + source
         + "\n"
         + (ROOT / "cli/bridge.hpp").read_text()
         + f"""
+#define NAIVE2DP_CLI_PROVENANCE
 #include <naive2dp/naive2dp.hpp>
 namespace dp = naive2dp;
 int main() {{
@@ -121,12 +131,13 @@ int main() {{
         in >> x.{k};
         for (long long v; in >> v;) x.{a}.push_back(v);
         x.{n}=x.{a}.size();
-        return {schema.function}(x);
+        return {oracle_call(schema)};
     }});
     ofstream trace(".n2dp/coefficients.txt");
     dp::IndexedNumericProblem<Scalar> p;
     p.minimum={minimum}; p.maximum={maximum}; p.oracle_max_value={maximum};
-    p.min_length={low}; p.oracle_max_length={min(high, max(low, 5))};
+    p.min_length={low}; p.oracle_max_length={horizon};
+    {limits}
     p.min_index={start}; p.oracle_max_index={min(end, start + 10)};
     p.oracle=[&](const dp::NumericWord& a, size_t k){{
         string input=to_string(k)+" "+dp::detail::encode_numbers(a);
@@ -138,7 +149,6 @@ int main() {{
     opts.seed={args.seed}ULL;
     opts.random_cases=8;
     opts.memory_limit={args.memory}ULL;
-    opts.oracle_source={json.dumps(source, ensure_ascii=False)};
     auto result=dp::learn(p,opts);
     if(result.status==dp::Status::OracleError){{cerr<<result.message;return 1;}}
     if (!result) return 0;
@@ -154,13 +164,15 @@ int main() {{
     )
     binary = compile_unit(adapter, "indexed")
     env = dict(os.environ, NAIVE2DP_CLANG_FORMAT=toolchain()[1])
-    result, _ = execute([binary], "", oracle.budget.remaining(), args.memory, "Learner", 16 << 20, env)
+    result, _ = execute([binary], "", oracle.budget.remaining(), args.memory, "Derivation", 16 << 20, env)
     observations = 0
     with (STATE / "coefficients.txt").open() as stream:
         for row in stream:
             answer, index, *items = map(int, row.split())
             obj = {n: len(items), k: index, a: items}
-            require(schema.within_small(obj), "kernel query outside oracle.small")
+            require(
+                schema.within_small(obj) and schema.domain.legal(obj), "kernel query outside oracle domain"
+            )
             oracle.record(obj, schema.answer(str(answer), obj))
             observations += 1
     report["adapter_queries"] = observations
@@ -169,5 +181,5 @@ int main() {{
     if not operation:
         return []
     if not code.startswith("// naive2dp:"):
-        raise Failure("LearnerError", "invalid indexed code")
+        raise Failure("DerivationError", "invalid indexed code")
     return [Kernel(a, k, n, modulus, operation, code)]

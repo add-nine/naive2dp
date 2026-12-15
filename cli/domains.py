@@ -1,6 +1,7 @@
 """Construction and validation of dependent input domains."""
 
 from contract import require
+from inequalities import Inequalities
 
 
 class Domain:
@@ -8,6 +9,11 @@ class Domain:
         self.schema = schema
         self.cases = schema.data.get("cases")
         self.constraints = schema.data.get("constraints", [])
+        self.structural = [
+            r for r in self.constraints if r["kind"] not in ("bound", "sum_bound", "product_bound")
+        ]
+        columns = {k.replace("$i", "*"): v for k, v in schema.columns.items()}
+        self.bounds = Inequalities(self.constraints, columns, schema.fields)
         self.total = {}
         self.witness = None
         self.trees = {}
@@ -18,7 +24,7 @@ class Domain:
                 "declare positive bounds for the case count",
             )
         used = set()
-        for rule in self.constraints:
+        for rule in self.structural:
             kind = rule["kind"]
             if kind == "sum":
                 key = rule["field"]
@@ -27,30 +33,43 @@ class Domain:
                     "sum requires @cases and a length",
                 )
                 self.total[key] = rule["max"]
-                require(schema.fields[key]["min"] * self.cases["min"] <= rule["max"], "infeasible total size")
+                require(
+                    schema.fields[key]["min"] * self.cases["min"] <= rule["max"],
+                    "infeasible total size",
+                )
                 require(
                     schema.fields[key]["max"]
                     <= rule["max"] - (self.cases["min"] - 1) * schema.fields[key]["min"],
                     "tighten the length upper bound to fit the total",
                 )
                 continue
-            if kind == "column_sum":
-                key, target = rule["array"], rule["target"]
+            if kind in ("column_sum", "column_cap"):
+                key, target = rule["array"], rule.get("target")
                 spec = schema.fields.get(key, {})
                 names = rule["members"]
                 require(
                     key not in used
                     and target not in used
+                    and target not in self.bounds.scalars
+                    and key not in self.bounds.rows
                     and target not in schema.lengths
                     and spec.get("type") == "array"
                     and spec["element"]["type"] == "record"
                     and not spec.get("offset")
                     and names
                     and len(set(names)) == len(names)
-                    and schema.fields.get(target, {}).get("type") in ("int", "int64"),
+                    and (
+                        (kind == "column_cap" and target is None and type(rule.get("max")) is int)
+                        or (
+                            kind == "column_sum"
+                            and schema.fields.get(target, {}).get("type") in ("int", "int64")
+                        )
+                    ),
                     "expected independent record columns and an integer total",
                 )
-                used.update((key, target))
+                used.add(key)
+                if target:
+                    used.add(target)
                 for attr in names:
                     col = spec["element"]["fields"].get(attr, {})
                     require(
@@ -66,9 +85,10 @@ class Domain:
                         return schema.small_bounds(k)
 
                     n, m = bounds(spec["length"])
-                    a, b = bounds(target)
+                    a, b = bounds(target) if target else (0, rule["max"])
                     require(
-                        m * sum(lo) <= b and n * sum(hi) >= a, "infeasible column sum at a length boundary"
+                        m * sum(lo) <= b and n * sum(hi) >= a,
+                        "infeasible column sum at a length boundary",
                     )
                 continue
             if kind == "edge_tree":
@@ -83,7 +103,10 @@ class Domain:
                 )
                 used.add(key)
                 size = spec["length"]
-                require(rule["left"] != rule["right"], "two distinct endpoint columns required")
+                require(
+                    rule["left"] != rule["right"],
+                    "two distinct endpoint columns required",
+                )
                 for attr in (rule["left"], rule["right"]):
                     col = spec["element"]["fields"].get(attr, {})
                     require(
@@ -99,7 +122,10 @@ class Domain:
                 from assignments import Witness
 
                 require(
-                    self.witness is None and rule["array"] not in used, "overlapping permutation constraints"
+                    self.witness is None
+                    and rule["array"] not in used
+                    and rule["array"] not in self.bounds.rows,
+                    "overlapping permutation constraints",
                 )
                 self.witness = Witness(schema, rule)
                 used.add(rule["array"])
@@ -143,19 +169,26 @@ class Domain:
         return tuple(zip(*(limits(c) for c in rule["members"]), strict=True))
 
     def legal(self, x):
-        for rule in self.constraints:
+        if not self.bounds.legal(x):
+            return False
+        for rule in self.structural:
             kind = rule["kind"]
             if kind == "sum":
                 continue
-            if kind == "column_sum":
-                if sum(row[c] for row in x[rule["array"]] for c in rule["members"]) != x[rule["target"]]:
+            if kind in ("column_sum", "column_cap"):
+                total = sum(row[c] for row in x[rule["array"]] for c in rule["members"])
+                if total > rule["max"] if kind == "column_cap" else total != x[rule["target"]]:
                     return False
                 continue
             if kind == "edge_tree":
                 from graphs import graph_ok
 
                 key = rule["array"]
-                if not graph_ok(self.trees[key], x, [(r[rule["left"]], r[rule["right"]]) for r in x[key]]):
+                if not graph_ok(
+                    self.trees[key],
+                    x,
+                    [(r[rule["left"]], r[rule["right"]]) for r in x[key]],
+                ):
                     return False
                 continue
             if kind == "witness":
@@ -180,18 +213,24 @@ class Domain:
     def construct(self, x, rng, trial, production):
         def limits(key):
             item = self.schema.fields[key]["element"]
-            return (item["min"], item["max"]) if production else self.schema.small_bounds(key + "[$i]")
+            lo, hi = (item["min"], item["max"]) if production else self.schema.small_bounds(key + "[$i]")
+            return lo, self.bounds.upper(key + "[*]", x, hi)
 
-        for rule in self.constraints:
+        for rule in self.structural:
             kind = rule["kind"]
             if kind == "sum":
                 continue
-            if kind == "column_sum":
+            if kind in ("column_sum", "column_cap"):
                 rows = x[rule["array"]]
-                target = rule["target"]
+                target = rule.get("target")
                 low, high = self.column_limits(rule, production)
                 left, right = len(rows) * sum(low), len(rows) * sum(high)
-                need = x[target] = max(left, min(right, x[target]))
+                if target:
+                    need = x[target] = max(left, min(right, x[target]))
+                else:
+                    cap = min(right, rule["max"])
+                    require(left <= cap, "infeasible column total")
+                    need = cap if production or trial == 1 else left if trial == 0 else rng.randint(left, cap)
                 for i, row in enumerate(rows):
                     for c, a, b in zip(rule["members"], low, high, strict=True):
                         left -= a

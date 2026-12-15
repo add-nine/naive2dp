@@ -35,6 +35,15 @@ def interview(layout, schema, rng, production=False):
         n = max(low, min(high, (1, 2, 3, 4, 2)[t % 5]))
         if n > 8:
             return
+        if schema.domain.bounds.order:
+            # Sampling a rectangular box and rejecting invalid rows becomes
+            # exponentially unlikely to succeed when every row depends on n.
+            x = schema.draw(rng, t, production=production, size=n)
+            if t % 3 == 0 and not schema.domain.structural:
+                for key in {col.array for col in layout.fields}:
+                    x[key] = x[key][:1] * x[layout.length]
+            yield x
+            continue
         par = {p: pick(p) for p in layout.parameters}
         if t < 10:
             par = {p: clamp(p, 1 + (t // 5 if j % 2 else 0)) for j, p in enumerate(par)}

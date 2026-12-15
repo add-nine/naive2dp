@@ -20,7 +20,7 @@ std::string emit_cpp(const LearnResult<OrderedNumericModel<F>>& result, const Or
     out << "V evaluate(const vector<long long>& A){const auto& C=embedded_values();";
     if (m.mode == OrderMode::Adjacent) {
         out << "if(A.empty())return " << empty << ";\n"
-            << "// 隣接する値の大小関係を記号にし、学習した遷移を適用する\n"
+            << "// 隣接する値の大小関係に対応する遷移を適用する\n"
             << "string word;for(size_t i=1;i<A.size();++i)word+=A[i-1]<A[i]?'<':A[i-1]==A[i]?'=':'>';"
             << "return evaluate(string_view(word));}\n";
     } else {
@@ -38,7 +38,7 @@ std::string emit_cpp(const LearnResult<OrderedNumericModel<F>>& result, const Or
             << "\n// Fenwick 木へ加算し、同じ末尾を持つ過去の部分列も残す\n"
             << "for(size_t j=0;j<DIM;++j)total[j]+=next[j];"
             << "for(size_t at=k+1;at<=values.size();at+=at&-at)for(size_t j=0;j<DIM;++j)tree[at][j]+=next[j];}"
-            << "\n// 空の部分列の寄与と、学習した終端重みを加える\n"
+            << "\n// 空の部分列の寄与と終端の重みを加える\n"
             << "return " << empty << "+dot(total,model.final);}\n";
     }
     out << "}\nusing namespace naive2dp;\n";
