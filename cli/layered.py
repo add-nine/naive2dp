@@ -28,12 +28,15 @@ class Axis:
     left: str
     right: str
     choices: tuple = ()
+    divisors: tuple = ()
 
     @property
     def size(self):
         return self.high - self.low + 1
 
     def slot(self):
+        if self.divisors:
+            return f"n2_id_{self.key}.at({self.key})"
         if self.choices:
             return "".join(f"{self.key}=={cpp(e)} ? {i} : " for i, e in enumerate(self.choices[:-1])) + str(
                 len(self.choices) - 1
@@ -93,12 +96,46 @@ def positive(guards, key, dec):
     return False
 
 
+def divisor_axis(key, high, moves):
+    # Only prime exponents of the observed factors can decrease. Bound the
+    # coordinate count without factoring the (possibly very large) initial value.
+    factors = set()
+    primes = set()
+    for e in moves:
+        if e == key:
+            continue
+        check(
+            isinstance(e, tuple)
+            and e[:2] == ("/", key)
+            and isinstance(e[2], tuple)
+            and e[2][:2] == ("gcd", key)
+        )
+        v = number(e[2][2])
+        check(1 <= v <= 64)
+        factors.add(v)
+        for p in range(2, v + 1):
+            while v % p == 0:
+                primes.add(p)
+                v //= p
+    size = 1
+    for p in primes:
+        power, count = p, 1
+        while power <= high:
+            power *= p
+            count += 1
+        size *= count
+    return Axis(key, 0, size - 1, "divisor", "", "", divisors=tuple(sorted(factors)))
+
+
 def infer_axis(step, j, seed, pos, depth):
     f, s = step.f, step.schema
     typ, key = f.params[j]
     check(not has_child(seed))
     values = [(e.args[j], e.guards) for e in step.edges]
     lo, hi = interval(s, f, seed)
+    if any(contains(e, "gcd") for e, _ in values):
+        check(typ in ("int", "long long") and lo > 0 and hi < 2 ** (31 if typ == "int" else 63))
+        return divisor_axis(key, hi, [e for e, _ in values])
     if typ == "bool":
         check(0 <= lo <= hi <= 1)
         return Axis(key, 0, 1, "boolean", "0", "1")
@@ -238,7 +275,7 @@ class Layers:
             "O(layers × states × work per step)",
             visits * (1 + len(self.step.edges)) + self.extra_cost,
             2 * width,
-            schema.input_bytes() + self.extra_bytes + 16 * width,
+            schema.input_bytes() + self.extra_bytes + (32 if self.f.result == "long double" else 16) * width,
             self.f.result,
             ("one layer per recursive call",),
         )
@@ -252,8 +289,27 @@ class Layers:
         start = cpp(self.initial[self.layer])
         sign = "-" if self.direction == 1 else "+"
         begin = []
+        closure = ""
+        storage = str(width)
         for a in self.axes:
-            if a.choices:
+            if a.divisors:
+                k = a.key
+                if len(self.axes) == 1:
+                    storage = f"n2_domain_{k}.size()"
+                seed = cpp(self.initial[self.step.keys.index(k)])
+                closure += f"""
+                // 到達できる約数を列挙し、連続した添字を割り当てる。
+                vector<long long> n2_domain_{k}{{{seed}}};
+                map<long long,int> n2_id_{k}{{{{{seed},0}}}};
+                for(size_t i=0;i<n2_domain_{k}.size();++i){{
+                    auto v=n2_domain_{k}[i];
+                    for(int t:{{{",".join(map(str, a.divisors))}}}){{
+                        auto u=v/gcd(v,t);
+                        if(n2_id_{k}.emplace(u,n2_domain_{k}.size()).second)n2_domain_{k}.push_back(u);
+                    }}
+                }}"""
+                begin.append(f"for(auto {k}:n2_domain_{k}){{")
+            elif a.choices:
                 seed = cpp(self.initial[self.step.keys.index(a.key)])
                 # On row zero only the seed exists. Read no column before index zero.
                 prev = ", ".join(cpp(("at", e[1], ("-", pos, "1"))) for e in a.choices)
@@ -261,18 +317,23 @@ class Layers:
                 if ({pos}) n2_values_{a.key}={{{prev}}}; else n2_values_{a.key}[0]={seed};
                 for(int n2_slot_{a.key}=0;n2_slot_{a.key}<({pos}?{a.size}:1);++n2_slot_{a.key}){{
                 int {a.key}=n2_values_{a.key}[n2_slot_{a.key}];""")
+            elif a.kind == "cursor":
+                begin.append(f"for(int {a.key}={a.right}; {a.key}>=0; --{a.key}){{")
             else:
                 begin.append(f"for(int {a.key}={a.left}; {a.key}<={a.right}; ++{a.key}){{")
         # The lookup in row i+1 decodes values using the columns of row i.
         # Keep the reader outside the per-state loop to avoid parameter shadowing.
-        child_params = ", ".join(t + " " + (k if k != pos else "") for t, k in f.params)
+        cursor = any(a.kind == "cursor" for a in self.axes)
+        outer = "n2_outer" if cursor else ""
+        child_params = ", ".join(t + " " + (k if k != pos else outer) for t, k in f.params)
+        row = f"(n2_outer == {pos} ? n2_row : n2_next_row)" if cursor else "n2_next_row"
         inner = "\n".join(render(self.step.body, tuple(range(len(f.params))), False))
         end_index = flat(self.axes)
         write = flat(self.axes, write=True)
         initial_slot = "0"
         for a in self.axes:
             value = cpp(self.initial[self.step.keys.index(a.key)])
-            slot = "0" if a.choices else (value if not a.low else f"({value} - ({a.low}))")
+            slot = "0" if a.choices or a.divisors else (value if not a.low else f"({value} - ({a.low}))")
             initial_slot = slot if initial_slot == "0" else f"({initial_slot} * {a.size} + {slot})"
         depth_expr = (
             f"int n2_depth=({pos} - ({start}))*({self.direction});"
@@ -283,12 +344,13 @@ class Layers:
         Answer solve(const Input& {f.input}) {{
             {f.prefix}
             {self.prelude}
+            {closure}
             // 再帰の終了位置から逆順に、隣り合う 2 層だけを保持する。
-            vector<{f.result}> n2_row({width}), n2_next_row({width});
+            vector<{f.result}> n2_row({storage}), n2_next_row({storage});
             for (int {pos}={self.end}; ; {pos}{sign}=1) {{
                 {depth_expr}
                 auto n2_next=[&]({child_params})->{f.result}{{
-                    return n2_next_row[{end_index}];
+                    return {row}[{end_index}];
                 }};
                 // 子の呼び出しを計算済みの行の参照に置き換える。
                 auto n2_value=[&]({params}) -> {f.result} {{
@@ -351,11 +413,43 @@ def rank(step, initial):
     raise Unsupported
 
 
+def cursors(step, initial, finish):
+    """Prove that every edge advances a nonempty subset of bounded input cursors."""
+    f = step.f
+    check(len(initial) >= 2 and all(v == "0" for v in initial))
+    check(all(t == "int" for t, _ in f.params) and not step.buckets)
+    limits = {}
+    for arr, key, guards in step.accesses:
+        spec = field_ref(step.schema, f, arr)
+        check(key in step.keys and spec["type"] in ("array", "string") and not spec.get("offset"))
+        end = f.input + "." + spec["length"]
+        check(limits.setdefault(key, end) == end and ("<", key, end) in guards)
+    check(set(limits) == set(step.keys))
+    for edge in step.edges:
+        check(edge.args != step.keys)
+        for key, value in zip(step.keys, edge.args, strict=True):
+            if value != key:
+                check(value == ("+", key, "1") and ("<", key, limits[key]) in edge.guards)
+    axes = []
+    for key in step.keys:
+        lo, hi = interval(step.schema, f, limits[key])
+        check(0 <= lo <= hi < 2**30)
+        axes.append(Axis(key, 0, hi, "cursor", "0", limits[key]))
+    # Roll the longest dimension. All other coordinates decrease within the row.
+    j = max(range(len(axes)), key=lambda i: axes[i].size)
+    outer = axes.pop(j)
+    return Layers(
+        f, step, j, initial, finish, outer.right, 1, outer.high, tuple(axes), transform="monotone cursors"
+    )
+
+
 def layered(schema, source):
     f = entry(schema, source)
     from layer_ir import uncached
     from layer_rules import index_scan, range_plan
 
+    if schema.kind == "real":
+        check(not f.prefix and len(f.params) > 1)
     if len(f.params) == 1 and " / " in f.body and not f.prefix.startswith(("array ", "string ", "auto ")):
         from division import division
 
@@ -373,6 +467,10 @@ def layered(schema, source):
     if any(stmt[0] == "range" for stmt in body):
         if schema.kind == "modular":
             return range_plan(schema, f, body, initial, finish)
+        if len(f.params) == 2 and any(node[0] == "range" and not literal(node[3][-1]) for node in body):
+            from layer_rules import extrema_plan
+
+            return extrema_plan(schema, f, body, initial, finish)
         expanded = []
         for stmt in body:
             if stmt[0] == "range":
@@ -397,7 +495,11 @@ def layered(schema, source):
     body, pre, transform, space, work = index_scan(schema, f, body)
     step = Step(schema, f, constants, body)
     check(step.edges)
-    j, end, direction, depth, bound = rank(step, initial)
+    try:
+        j, end, direction, depth, bound = rank(step, initial)
+    except Unsupported:
+        check(not pre and not starts)
+        return cursors(step, initial, finish)
     for arr, index in step.reads:
         if arr.startswith('"'):
             check(
@@ -412,6 +514,11 @@ def layered(schema, source):
         check(f.input + "." + field["length"] == length)
         check(direction == 1)
     axes = tuple(infer_axis(step, k, v, step.keys[j], depth) for k, v in enumerate(initial) if k != j)
+    for a in axes:
+        if a.divisors:
+            work += a.size * len(a.divisors)
+            space += 96 * a.size
+            transform = "divisor closure"
     if any(a.choices for a in axes):
         check(direction == 1 and initial[j] == "0")
     check(

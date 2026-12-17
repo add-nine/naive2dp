@@ -5,9 +5,10 @@ from math import gcd
 
 from choices import ref
 from history import matches_observations
+from identify import observations
 from indexed import Algebra
 from quotient import Axis, FractionBound, Quotient
-from subset import Objective, RowCost, objectives, observations
+from subset import Objective, RowCost, SubsetProbe, objectives
 
 
 def predicates(layout, schema, columns):
@@ -80,6 +81,12 @@ def candidates(layout, schema, data, columns):
                 yield Quotient(n, axes, o)
 
 
+def prediction(m, probe):
+    masks = probe.accepted(m.axes)
+    value = probe.evaluate(masks, m.objective, m.skip, m.take) if masks else None
+    return m.read(probe.obj, value)
+
+
 def infer_quotients(layout, schema, oracle, log):
     columns = [c for c in layout.fields if c.minimum >= 0]
     if not columns or len(columns) * max(1, len(layout.parameters)) > 12:
@@ -94,11 +101,11 @@ def infer_quotients(layout, schema, oracle, log):
     sample = {}
     for obj, y in data:
         sample.setdefault((obj[layout.length], y), obj)
-    probes = [(x, y) for (_, y), x in sample.items()]
+    probes = [(SubsetProbe(x, n), y) for (n, y), x in sample.items()]
     models = []
     for m in candidates(layout, schema, data, columns):
         oracle.budget.remaining()
-        if all(m.evaluate(x) == y for x, y in probes) and matches_observations(schema, m, oracle):
+        if all(prediction(m, p) == y for p, y in probes) and matches_observations(schema, m, oracle):
             models.append(m)
             if len(models) > 256:
                 return []

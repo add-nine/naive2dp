@@ -292,3 +292,127 @@ def infer_subsequences(schema, oracle, seed, log):
     if good:
         log("subsequence-inversion", projection=vector, models=[m.describe() for m in good])
     return good
+
+
+@dataclass(frozen=True)
+class Lexicographic:
+    field: str
+    rank: str
+    alphabet: str
+    minimum: int
+    gap: int
+    missing: str
+
+    def describe(self):
+        return dict(topology="ordered language", operator="unrank", **asdict(self))
+
+    def evaluate(self, x):
+        s = x[self.field]
+        words = set()
+
+        def extend(i, prefix):
+            for j in range(i, len(s)):
+                t = prefix + s[j]
+                words.add(t)
+                extend(j + self.gap + 1, t)
+
+        extend(0, "")
+        k = x[self.rank] - self.minimum
+        if k >= len(words):
+            return self.missing
+        return sorted(words, key=lambda t: tuple(map(self.alphabet.index, t)))[k]
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.field]["length"]]["max"]
+        if n < 2**30:
+            yield Plan(
+                "lexicographic",
+                "O(N × alphabet)",
+                n * (2 * len(self.alphabet) + 4),
+                3 * n + 1,
+                s.input_bytes() + 24 * n + 8192,
+            )
+
+    def cpp(self, plan):
+        import json
+
+        return f"""Answer solve(const Input& x){{
+            const auto& s=x.{self.field};
+            int n=s.size();
+            unsigned long long k=x.{self.rank}{" + 1ULL" if not self.minimum else ""};
+            constexpr string_view alphabet={json.dumps(self.alphabet)};
+            constexpr int gap={self.gap};
+            string ans;
+            vector<unsigned long long> count(n+1,1);
+            array<vector<int>,128> pos;
+            // 各文字の最初の出現だけを使うと、同じ文字列を重複して数えない。
+            // 空の続きを含め、指定順位を超える個数は切り詰める。
+            for(int i=n-1;i>=0;--i){{
+                pos[int(s[i])].push_back(i);
+                for(int c:alphabet)if(!pos[c].empty()){{
+                    auto v=count[min(n,pos[c].back()+1+gap)];
+                    count[i]+=min(v,k-count[i]);
+                }}
+            }}
+            // 先頭文字ごとの区間を順に飛ばし、目的の文字だけを確定する。
+            for(int i=0;k;){{
+                bool found=false;
+                for(int c:alphabet){{
+                    auto& a=pos[c];
+                    while(!a.empty()&&a.back()<i)a.pop_back();
+                    if(a.empty())continue;
+                    int j=min(n,a.back()+1+gap);
+                    if(k>count[j]){{k-=count[j];continue;}}
+                    ans+=char(c); --k; i=j; found=true;
+                    break;
+                }}
+                if(!found)return {json.dumps(self.missing)};
+            }}
+            return ans;
+        }}"""
+
+
+def infer_ordered(s, oracle, seed, log):
+    from identify import identify
+
+    if s.witness or s.domain.constraints or len(s.fields) != 3:
+        return []
+    words = [k for k, v in s.fields.items() if v["type"] == "string"]
+    if len(words) != 1:
+        return []
+    key = words[0]
+    spec = s.fields[key]
+    if spec.get("offset"):
+        return []
+    n = spec["length"]
+    (k,) = set(s.fields) - {n, key}
+    rank = s.fields[k]
+    if rank["type"] not in ("int", "int64") or rank["min"] not in (0, 1):
+        return []
+    low, high = s.small_bounds(n)
+    first, top = s.small_bounds(k)
+    alphabet = "".join(sorted(set(spec["alphabet"])))
+    if low > 1 or not 5 <= high <= 16 or first != rank["min"] or top < first + 3 or not alphabet.isascii():
+        return []
+
+    def obj(t, i):
+        return {key: t, n: len(t), k: i + first}
+
+    missing = oracle.ask(obj(alphabet[0], 1))
+    if not missing.isascii() or len(missing) > 64:
+        return []
+    models = [
+        Lexicographic(key, k, a, first, g, missing)
+        for a in dict.fromkeys((alphabet, alphabet[::-1]))
+        for g in range(4)
+    ]
+
+    def probes():
+        rng = Random(seed)
+        for t in (alphabet[0] * 5, (alphabet[-1] + alphabet[0]) * 2, alphabet[-1]):
+            for i in range(4):
+                yield obj(t, i)
+        for _ in range(18):
+            yield obj("".join(rng.choices(alphabet, k=rng.randint(2, high))), rng.randint(0, top - first))
+
+    return identify(s, oracle, models, probes(), log)

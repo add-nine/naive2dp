@@ -565,7 +565,7 @@ class Session:
                 ranges=schema.small,
                 timeout_count=len(self.report["profile"]["timeouts"]),
             )
-        if schema.kind == "vector" and schema.answer_size() * 64 > args.memory:
+        if schema.vector and schema.answer_size() * 64 > args.memory:
             raise Failure("ProductionTooLarge", "set @small for the output length")
         evidence = self.report["evidence"]
         tested = 0
@@ -682,7 +682,7 @@ class Session:
         )
         evidence.update(
             semantic="VALIDATED",
-            numeric="TOLERANCE_TESTED" if schema.kind == "real" else "EXACT",
+            numeric="TOLERANCE_TESTED" if schema.floating else "EXACT",
         )
         if self.oracle.certificates:
             save(STATE / "certificates.json", self.oracle.certificates)
@@ -722,6 +722,7 @@ class Session:
             self.budget.remaining()
             start = time.monotonic()
             before = self.oracle.calls
+            build_start = self.report["build_seconds"]
             try:
                 with self.oracle.batch():
                     cpp, model, seen = synthesize(
@@ -731,6 +732,8 @@ class Session:
                 elapsed = time.monotonic() - start
                 queries = self.oracle.calls - before
                 self.report["search_seconds"] = self.report.get("search_seconds", 0) + elapsed
+                built = self.report["build_seconds"] - build_start
+                self.report["search_build_seconds"] = self.report.get("search_build_seconds", 0) + built
                 self.report["search_queries"] = self.report.get("search_queries", 0) + queries
             seen.update(schema.encode(x) for x, _ in tests)
             seen.update(self.oracle.observed)

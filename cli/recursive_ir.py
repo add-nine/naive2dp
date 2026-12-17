@@ -319,6 +319,7 @@ def cpp(e, prec=0):
         "min",
         "max",
         "lcm",
+        "gcd",
         "abs",
         "int",
         "popcount",

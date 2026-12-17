@@ -12,11 +12,12 @@ class StepParser(Parser):
         return ("field", a, self.identifier())
 
     def primary(self):
-        if self.match("lcm"):
+        if self.head in ("gcd", "lcm"):
+            op = self.take()
             self.need("(")
             a = self.arguments(")")
             check(len(a) == 2)
-            return ("lcm", *a)
+            return (op, *a)
         if self.head in ("abs", "int", "popcount"):
             op = self.take()
             self.need("(")
@@ -127,12 +128,16 @@ def normalized(schema, f):
     expr = rf"int \( {f.input} \. ({NAME}) \. size \( \) \)"
     body = re.sub(expr, size, f.body)
     body = re.sub(rf"int \( (?:std :: )?ssize \( {f.input} \. ({NAME}) \) \)", size, body)
+    body = re.sub(rf"(long long {NAME} = -? ?[0-9]+(?:LL)?) , ({NAME} = )", r"\1 ; long long \2", body)
     return replace(f, body=body)
 
 
 def entry(schema, source):
     f = normalized(schema, extract(schema, source))
-    check(f.result in ("int", "long long", "bool") and schema.kind in ("int", "int64", "modular", "bool"))
+    check(
+        (f.result in ("int", "long long", "bool") and schema.kind in ("int", "int64", "modular", "bool"))
+        or (f.result == "long double" and schema.kind == "real")
+    )
     check(all(t in ("int", "bool", "long long") for t, name in f.params))
     check(f.self_name != f.name)
     return f
@@ -198,6 +203,7 @@ class Step:
         self.edges = []
         self.buckets = {}
         self.reads = set()
+        self.accesses = []
         self.positive = {}
         self.work = 0
         self.constants = constants
@@ -225,12 +231,16 @@ class Step:
             self.edges.append(Invocation(tuple(replace_names(x, aliases) for x in values), guards))
         elif op == "at":
             check(values[0] in self.inputs or isinstance(values[0], str) and values[0].startswith('"'))
-            self.reads.add((values[0], replace_names(values[1], aliases)))
+            index = replace_names(values[1], aliases)
+            self.reads.add((values[0], index))
+            self.accesses.append((values[0], index, guards))
         elif op in ("front", "back", "count"):
             raise Unsupported
         elif op in ("/", "%", "<<", ">>"):
             divisor = replace_names(values[1], aliases)
-            if op in ("/", "%") and divisor in self.positive:
+            if op == "/" and isinstance(divisor, tuple) and divisor[:2] == ("gcd", values[0]):
+                check(literal(divisor[2]) and 0 < number(divisor[2]) <= 64)
+            elif op in ("/", "%") and divisor in self.positive:
                 pass
             else:
                 check(
@@ -252,7 +262,12 @@ class Step:
             if op == "if":
                 self.read(args[0], local, aliases, guards)
                 cond = replace_names(args[0], aliases)
+                # Declarations in a branch leave scope at its closing brace.
+                outer = self.bound.copy()
                 self.visit(args[1], local, aliases, guards + (cond,))
+                for name in self.bound - outer:
+                    self.positive.pop(name, None)
+                self.bound = outer
                 if args[1] and args[1][-1][0] == "return":
                     guards += (("u!", cond),)
             elif op == "let":

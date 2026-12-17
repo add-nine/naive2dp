@@ -6,10 +6,11 @@ from itertools import combinations, product
 from choices import ref
 from conflicts import Exclusion, Relation
 from history import matches_observations
+from identify import observations
 from indexed import Algebra
 from projection import Projected, coordinates, primitive
 from quotient_search import infer_fraction, infer_quotients
-from subset import Layout, learnable, objectives, observations
+from subset import Layout, SubsetProbe, learnable, objectives, subset_sums
 
 
 def interview(layout, schema, rng, production=False):
@@ -321,31 +322,7 @@ def infer_equations(layout, witnesses, hints):
 
 def hits(layout, eq, obj):
     shifts, target = coordinates(layout, eq, obj)
-    sums = [0]
-    for d in shifts:
-        sums += [s + d for s in sums]
-    return sum(1 << i for i, s in enumerate(sums) if i and s == target)
-
-
-def evaluate_masks(obj, masks, objective):
-    if not masks:
-        return objective.missing
-    if not objective.optimize:
-        if objective.algebra == Algebra.REACH:
-            return 1
-        return masks.bit_count() % objective.modulus if objective.modulus else masks.bit_count()
-
-    def value(mask):
-        if objective.score is None:
-            return mask.bit_count()
-        return sum(objective.score.value(obj, i) for i in range(mask.bit_length()) if mask >> i & 1)
-
-    result = None
-    while masks:
-        bit = masks & -masks
-        result = objective.merge(result, value(bit.bit_length() - 1))
-        masks -= bit
-    return result
+    return sum(1 << i for i, s in enumerate(subset_sums(shifts)) if i and s == target)
 
 
 def spacing_rules(layout, schema):
@@ -394,12 +371,14 @@ def infer_projection(layout, schema, oracle, samples, rng, hints, log):
     log("projection", witnesses=len(witnesses), equations=len(equations), surviving=len(admissible))
     scores = list(objectives(layout, schema))
 
+    probes = [(SubsetProbe(x, x[layout.length]), y) for x, y in small]
+
     def fit(axes, signatures, spacing=None):
         possible = scores
         signal = False
-        for (obj, y), masks in zip(small, signatures, strict=True):
+        for (probe, y), masks in zip(probes, signatures, strict=True):
             signal |= bool(masks)
-            possible = [o for o in possible if evaluate_masks(obj, masks, o) == y]
+            possible = [o for o in possible if probe.evaluate(masks, o) == y]
             if not possible:
                 return []
         return [Projected(layout, axes, o, spacing) for o in possible] if signal else []
@@ -438,22 +417,18 @@ def infer_projection(layout, schema, oracle, samples, rng, hints, log):
     return separate(models, layout, schema, oracle, rng, interview)
 
 
-def infer_subsets(schema, oracle, samples, seed, hints, log):
+def subset_groups(schema, oracle, samples, seed, hints, log):
     layout = Layout.from_schema(schema)
     if not layout or not samples:
-        return []
+        return
     rng = random.Random(seed ^ 0xC105E)
     hints = hints.get("subset", {})
     if not hints.get("equations"):
-        found = infer_exclusion(layout, schema, oracle, samples, rng, hints)
-        if found:
-            return found
-    found = infer_projection(layout, schema, oracle, samples, rng, hints, log)
-    if not found and hints.get("equations"):
-        found = infer_exclusion(layout, schema, oracle, list(observations(schema, oracle)), rng, hints)
-    if not found:
-        found = infer_quotients(layout, schema, oracle, log)
-        if not found:
-            found = infer_fraction(layout, schema, oracle, log)
-        found = separate(found, layout, schema, oracle, rng, interview)
-    return found
+        yield infer_exclusion(layout, schema, oracle, samples, rng, hints)
+    yield infer_projection(layout, schema, oracle, samples, rng, hints, log)
+    if hints.get("equations"):
+        yield infer_exclusion(layout, schema, oracle, list(observations(schema, oracle)), rng, hints)
+    for infer in (infer_quotients, infer_fraction):
+        models = infer(layout, schema, oracle, log)
+        if models:
+            yield separate(models, layout, schema, oracle, rng, interview)

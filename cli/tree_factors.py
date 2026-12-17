@@ -6,6 +6,7 @@ a boundary table or a generating function over edge contributions.
 
 import itertools
 from dataclasses import asdict, dataclass
+from math import comb
 from random import Random
 
 from indexed import Plan
@@ -46,11 +47,14 @@ class TreeFactors:
 @dataclass(frozen=True)
 class Forest(TreeFactors):
     degree: int
+    mod: int = 0
+    isolated: bool = True
+    exact: bool = False
 
     def describe(self):
         return dict(
             topology="tree",
-            aggregation="max-plus",
+            aggregation="count" if self.mod else "max-plus",
             axes=["degree", "components"],
             **asdict(self),
         )
@@ -58,7 +62,7 @@ class Forest(TreeFactors):
     def evaluate(self, x):
         # Fix the edge set; unused vertices can be inserted as isolated components.
         edges = self.edges(x)
-        values = x[self.column]
+        values = x[self.column] if self.column else [0] * x[self.vertices]
         limit = x[self.parameter]
         best = 0
         for bits in range(1 << len(edges)):
@@ -70,10 +74,15 @@ class Forest(TreeFactors):
             left = limit + bits.bit_count() - sum(bool(v) for v in degrees)
             if left < 0 or max(degrees) > self.degree:
                 continue
+            if self.mod:
+                unused = degrees.count(0) if self.isolated else 0
+                start = left if self.exact else 0
+                best += sum(comb(unused, i) for i in range(start, min(left, unused) + 1))
+                continue
             gain = sum(v for v, d in zip(values, degrees) if d)
             extra = sorted((v for v, d in zip(values, degrees) if not d and v > 0), reverse=True)
             best = max(best, gain + sum(extra[:left]))
-        return best
+        return best % self.mod if self.mod else best
 
     def plans(self, schema):
         n = schema.fields[self.vertices]["max"]
@@ -89,6 +98,22 @@ class Forest(TreeFactors):
             )
 
     def cpp(self, plan):
+        init = f"x.{self.column}[v]" if self.column else "1"
+        identity = "1" if self.mod else "0"
+        absent = "0" if self.mod else "LLONG_MIN"
+        join = f"cur[a]*child[b]%{self.mod}" if self.mod else "cur[a]+child[b]"
+        update = f"value=(value+score)%{self.mod};" if self.mod else "value=max(value,score);"
+        # An unused vertex and an isolated selected vertex are distinct. A
+        # child can still lose its isolation until its parent edge is decided.
+        guard = "" if self.isolated else " && q!=1"
+        answer = "return *max_element(dp.begin(),dp.begin()+width);"
+        if self.mod:
+            answer = f"""
+            long long ans=0;
+            for(int a={"k*limit" if self.exact else "0"};a<width;++a)
+                {"if(a%limit!=1)" if not self.isolated else ""}
+                ans=(ans+dp[a])%{self.mod};
+            return ans;"""
         return f"""
         Answer solve(const Input& x){{
             {self.traversal()}
@@ -96,13 +121,13 @@ class Forest(TreeFactors):
             int k=x.{self.parameter};
             // 状態 0 は頂点を使わず、状態 d+1 は選んだ辺が d 本。
             int width=(k+1)*limit;
-            constexpr long long none=LLONG_MIN;
+            constexpr long long none={absent};
             vector<long long> dp(n*width,none),next(width);
             for(int i=n-1;i>=0;--i){{
                 int v=order[i];
                 auto cur=dp.data()+v*width;
-                cur[0]=0;
-                if(k)cur[limit+1]=x.{self.column}[v];
+                cur[0]={identity};
+                if(k)cur[limit+1]={init};
                 for(int u:g[v])if(parent[u]==v){{
                     fill(next.begin(),next.end(),none);
                     auto child=dp.data()+u*width;
@@ -110,22 +135,22 @@ class Forest(TreeFactors):
                         for(int b=0;b<width;++b)if(child[b]!=none){{
                             int count=a/limit+b/limit;
                             int p=a%limit,q=b%limit;
-                            auto score=cur[a]+child[b];
-                            if(count<=k){{
+                            auto score={join};
+                            if(count<=k{guard}){{
                                 auto& value=next[count*limit+p];
-                                value=max(value,score);
+                                {update}
                             }}
                             // 辺を選ぶと、二つの連結成分が一つになる。
                             if(p && q && p<=degree && q<=degree && count<=k+1){{
                                 auto& value=next[(count-1)*limit+p+1];
-                                value=max(value,score);
+                                {update}
                             }}
                         }}
                     }}
                     copy(next.begin(),next.end(),cur);
                 }}
             }}
-            return *max_element(dp.begin(),dp.begin()+width);
+            {answer}
         }}
         """
 
@@ -222,6 +247,12 @@ def factors(s):
     lo, hi = s.small_bounds(n)
     if lo > 5 or not 5 <= hi <= 12:
         return
+    if s.kind == "modular" and len(s.fields) == 3 and not s.domain.constraints:
+        (key,) = set(s.fields) - {name, n}
+        spec = s.fields[key]
+        if spec["type"] == "int" and spec["min"] >= 0:
+            for degree, isolated, exact in itertools.product(range(1, 5), (False, True), (True, False)):
+                yield Forest(name, n, base, "", key, degree, s.output["modulus"], isolated, exact)
     for col, a in s.fields.items():
         if a["type"] != "array" or a["element"]["type"] not in ("int", "int64"):
             continue

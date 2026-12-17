@@ -6,9 +6,9 @@ from itertools import permutations
 from pathlib import Path
 
 from assignments import Relation
+from identify import observations
 from indexed import Plan
 from linear_fit import fit_integer, linear_cpp
-from subset import observations
 
 
 def attributes(mask):

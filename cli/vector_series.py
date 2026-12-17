@@ -9,6 +9,7 @@ from random import Random
 
 from choices import columns, make_rows, ref
 from history import matches_observations
+from identify import observations
 from indexed import Column, Plan
 from residual import Unsupported
 from weighted_history import basis, inverse, multiply
@@ -342,8 +343,8 @@ def recover(schema, oracle, letters, seed):
         model = VectorSeries(
             letters, mod, low, start, mats, out, "observation", access, coords, tuple(history)
         )
-        for text in sorted(oracle.observed.intersection(oracle.cache)):
-            tests[tuple(letters.read(schema.parse(text)))] = None
+        for obj, _ in observations(schema, oracle):
+            tests[tuple(letters.read(obj))] = None
         witness = next((w for w in list(tests) if model.predict(w) != ask(w)), None)
         if witness is None:
             candidates = []

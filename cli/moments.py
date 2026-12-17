@@ -7,8 +7,9 @@ from random import Random
 from choices import columns, ref
 from identify import identify
 from indexed import Plan
+from linear_fit import solve_mod
 from recurrence import residue_cpp
-from state_summary import samples, solve_mod
+from state_summary import samples
 
 FEATURES = ("1", "len", "sum", "square", "len*len", "len*sum", "sum*sum")
 

@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 
+from contract import cpp_char
 from indexed import Algebra, Plan
 
 
@@ -87,8 +88,9 @@ class RepeatedRelation:
     size: str
     exponent: str
     symbol: str
-    trace: bool
+    readout: str
     modulus: int
+    paths: bool = False
 
     def describe(self):
         return {"topology": "repeat", "operator": "matrix-product", **asdict(self)}
@@ -96,27 +98,69 @@ class RepeatedRelation:
     def evaluate(self, x):
         a = x[self.field]
         n = len(a)
+        mat = [[int(c == self.symbol) for c in row] for row in a]
+        if self.paths:
+            # Enumerate simple paths for the small interpreter, including
+            # choosing to stay at the starting vertex.
+            def visit(i, used, row):
+                row[i] += 1
+                for j in range(n):
+                    if mat[i][j] and j not in used:
+                        visit(j, used | {j}, row)
+
+            paths = [[0] * n for _ in a]
+            for i in range(n):
+                visit(i, {i}, paths[i])
+            mat = paths
         total = 0
         for start in range(n):
             row = [int(i == start) for i in range(n)]
             for _ in range(x[self.exponent]):
-                row = [
-                    sum(row[i] for i in range(n) if a[i][j] == self.symbol) % self.modulus for j in range(n)
-                ]
-            total += row[start] if self.trace else sum(row)
+                row = [sum(row[i] * mat[i][j] for i in range(n)) % self.modulus for j in range(n)]
+            if self.readout == "entry":
+                return row[0]
+            total += row[start] if self.readout == "trace" else sum(row)
         return total % self.modulus
 
     def plans(self, schema):
         n = schema.fields[self.size]["max"]
+        cells = n * (1 << n) if self.paths else 0
         yield Plan(
-            "matrix-power",
-            "O(N³ log(K+1))",
-            2 * n**3 * schema.fields[self.exponent]["max"].bit_length(),
-            3 * n * n,
-            24 * n * n + 96 * n,
+            "path-matrix-power" if self.paths else "matrix-power",
+            "O(N³ 2^N + N³ log(K+1))" if self.paths else "O(N³ log(K+1))",
+            2 * n**3 * schema.fields[self.exponent]["max"].bit_length() + cells * n * (n + 1),
+            3 * n * n + cells,
+            24 * n * n + 96 * n + 8 * cells,
         )
 
     def cpp(self, plan):
+        step = (
+            f"for(int i=0;i<n;++i)for(int j=0;j<n;++j)a[i][j]=x.{self.field}[i][j]=={cpp_char(self.symbol)};"
+        )
+        if self.paths:
+            step = f"""
+            // 訪問済み集合と終点を持ち、単純路の本数を始点と終点ごとにまとめる。
+            for(int s=0;s<n;++s){{
+                vector<long long> dp((1<<n)*n);
+                dp[(1<<s)*n+s]=1;
+                for(int mask=1;mask<(1<<n);++mask)if(mask>>s&1){{
+                    for(int i=0;i<n;++i)if(auto v=dp[mask*n+i]){{
+                        a[s][i]=(a[s][i]+v)%mod;
+                        for(int j=0;j<n;++j)if(!(mask>>j&1) && x.{self.field}[i][j]=={cpp_char(self.symbol)}){{
+                            auto& t=dp[(mask|1<<j)*n+j];
+                            t=(t+v)%mod;
+                        }}
+                    }}
+                }}
+            }}"""
+        answer = (
+            "return r[0][0];"
+            if self.readout == "entry"
+            else f"""
+            long long ans=0;
+            for(int i=0;i<n;++i)for(int j=0;j<n;++j){"if(i==j)" if self.readout == "trace" else ""}ans=(ans+r[i][j])%mod;
+            return ans;"""
+        )
         return f"""Answer solve(const Input& x){{
             const int n=x.{self.size};
             constexpr int mod={self.modulus};
@@ -127,19 +171,15 @@ class RepeatedRelation:
                     c[i][j]=(c[i][j]+a[i][k]*b[k][j])%mod;
                 return c;
             }};
-            // 1 回の遷移を二乗して、指定された回数の積を作る。
             Matrix a(n,vector<long long>(n)),r=a;
-            for(int i=0;i<n;++i){{
-                r[i][i]=1;
-                for(int j=0;j<n;++j)a[i][j]=x.{self.field}[i][j]=={ord(self.symbol)};
-            }}
+            for(int i=0;i<n;++i)r[i][i]=1;
+            {step}
+            // 1 回の遷移を二乗して、指定された回数の積を作る。
             for(auto k=x.{self.exponent};k;k>>=1){{
                 if(k&1)r=mul(r,a);
                 a=mul(a,a);
             }}
-            long long ans=0;
-            for(int i=0;i<n;++i)for(int j=0;j<n;++j){"if(i==j)" if self.trace else ""}ans=(ans+r[i][j])%mod;
-            return ans;
+            {answer}
         }}
         """
 
@@ -204,12 +244,17 @@ def products(schema):
                 schema.kind == "modular"
                 and elem["type"] == "string"
                 and elem["length"] == n
+                and not (spec.get("offset") or elem.get("offset"))
                 and schema.small_bounds(k)[1] <= 24
                 and schema.small_bounds(n)[1] <= 12
             ):
                 for symbol in elem["alphabet"]:
-                    for trace in (False, True):
-                        yield RepeatedRelation(name, n, k, symbol, trace, mod)
+                    for read in ("sum", "trace", "entry"):
+                        if read == "entry" and schema.fields[n]["min"] < 1:
+                            continue
+                        yield RepeatedRelation(name, n, k, symbol, read, mod)
+                        if schema.fields[n]["max"] <= 16 and schema.small_bounds(n)[1] <= 7:
+                            yield RepeatedRelation(name, n, k, symbol, read, mod, True)
             if elem["type"] != "record":
                 continue
             for shift in elem["fields"]:

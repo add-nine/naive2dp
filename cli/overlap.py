@@ -4,9 +4,9 @@ import random
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
+from identify import observations
 from indexed import Plan
 from linear_fit import fit_integer, linear_cpp
-from subset import observations
 
 
 def basis(x):

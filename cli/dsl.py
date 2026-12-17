@@ -154,7 +154,7 @@ def polynomial(expr, resolve):
 
 
 def output(text):
-    if text in ("int", "int64", "bool"):
+    if text in ("int", "int64", "bool", "string"):
         return {"type": text}
     if text == "bool yesno":
         return {"type": "bool", "labels": ["No", "Yes"]}
@@ -169,6 +169,14 @@ def output(text):
             "absolute_tolerance": number(m[1], True),
             "relative_tolerance": number(m[2], True),
         }
+    if m := re.fullmatch(r"vector\[(2\^)?(\w+)\]\s+(real\s+abs=\S+\s+rel=\S+)(?:\s+line=(space))?", text):
+        result = output(m[3])
+        result.update(type="real_vector", length=int(m[2]) if m[2].isdigit() else m[2])
+        if m[1]:
+            result["power_of_two"] = True
+        if m[4]:
+            result["line"] = m[4]
+        return result
     if m := re.fullmatch(r"vector\[(\w+)([+-]\d+)?\](?:\s+mod=(\S+))?(?:\s+line=(space))?", text):
         result = {"type": "vector", "length": int(m[1]) if m[1].isdigit() else m[1]}
         if m[2]:
@@ -465,12 +473,14 @@ def parse(text, path="input.n2dp", offset=0):
                     layout.append({"repeat": n, "read": [key + "[$i]"]})
                 else:
                     fail("UnsupportedSchemaFeature", f"unknown collection {kind}")
-            elif m := re.fullmatch(r"(\w+)\[(\w+)([+-]\d+)?\]", s):
-                key, n = m[1], length(m[2])
+            elif m := re.fullmatch(r"(\w+)\[(2\^)?(\w+)([+-]\d+)?\]", s):
+                key, n = m[1], length(m[3])
                 name_ok(key, fields)
                 fields[key] = array(n, {"type": "auto"})
-                if m[3]:
-                    fields[key]["offset"] = int(m[3])
+                if m[2]:
+                    fields[key]["power_of_two"] = True
+                if m[4]:
+                    fields[key]["offset"] = int(m[4])
                 register(key, key + "[*]", fields[key]["element"])
                 layout.append({"repeat": n, "read": [key + "[$i]"]})
             elif m := re.fullmatch(r"(\w+)\s*:\s*string", s):

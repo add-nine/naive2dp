@@ -17,6 +17,8 @@ class DictionaryFold:
     pack: bool
     collection: bool
     alphabet: str
+    mod: int = 0
+    depth: int = 0
 
     def describe(self):
         return {"topology": "segments", "learner": "dictionary", **asdict(self)}
@@ -29,6 +31,15 @@ class DictionaryFold:
             valid = {
                 w[:i] if self.language == "prefix" else w[-i:] for w in words for i in range(1, len(w) + 1)
             }
+        if self.mod:
+            # Count distinct words, even when several cuts produce the same text.
+            words = [set() for _ in range(x[self.text] + 1)]
+            words[0].add("")
+            for i in range(1, len(words)):
+                for w in valid:
+                    if len(w) <= i:
+                        words[i].update(t + w for t in words[i - len(w)])
+            return len(words[-1]) % self.mod
         s = x[self.text]
         dp = [0]
         for i in range(1, len(s) + 1):
@@ -38,13 +49,25 @@ class DictionaryFold:
 
     def plans(self, schema):
         spec = schema.fields[self.patterns]
-        n = schema.fields[schema.fields[self.text]["length"]]["max"]
+        n = schema.fields[self.text if self.mod else schema.fields[self.text]["length"]]["max"]
         k = schema.fields[spec["length"]]["max"]
         total = k
         if self.collection:
             word = spec["element"]
             total = min(k * word["max_size"], word.get("total", k * word["max_size"]))
         if max(n, total) >= 2**30:
+            return
+        if self.mod:
+            a = len(self.alphabet)
+            nodes = min(1 + total, sum(a**i for i in range(self.depth + 1)))
+            states = nodes << self.depth
+            yield Plan(
+                "dictionary-language",
+                "O(N × trie × alphabet × 2^D)",
+                a * (total + n * states),
+                2 * states,
+                schema.input_bytes() + 16 * states + 16 * (a + 5) * nodes,
+            )
             return
         # Only exact covers can need more than one predecessor per endpoint.
         visits = 1
@@ -74,17 +97,46 @@ class DictionaryFold:
         else:
             step = """// 使える語の接頭辞も使えるので、最も長い一致だけでよい。
             if(v)dp[i]=dp[i-depth[v]]+1;"""
+        mark = "out[v]=v;"
+        link = "if(out[f])out[v]=out[f];" if self.pack else "if(!out[v])out[v]=out[f];"
+        prefix, suffix = s.split("@FOLD")
+        if self.mod:
+            mark = "out[v]|=1<<(depth[v]-1);"
+            link = "out[v]|=out[f];"
+            suffix = f"""
+            // 直近の各位置で分割できたかをビットで持つ。分割の仕方が複数あっても一度だけ数える。
+            constexpr int width=1<<{self.depth},mod={self.mod};
+            vector<long long> dp(go.size()*width),next(dp);
+            dp[1]=1;
+            for(int i=0;i<x.{self.text};++i){{
+                fill(next.begin(),next.end(),0);
+                for(int v=0;v<int(go.size());++v)for(int mask=1;mask<width;++mask){{
+                    auto ways=dp[v*width+mask];
+                    if(!ways)continue;
+                    for(int u:go[v]){{
+                        int m=(mask*2)%width+bool(mask&out[u]);
+                        auto& dest=next[u*width+m];
+                        dest=(dest+ways)%mod;
+                    }}
+                }}
+                dp.swap(next);
+            }}
+            long long ans=0;
+            for(int i=1;i<int(dp.size());i+=2)ans=(ans+dp[i])%mod;
+            return ans;
+            }}"""
+        s = prefix + suffix
         for key, value in {
             "SIGMA": str(len(self.alphabet)),
-            "TERMINAL": "out[v]=v;" if self.language == "exact" else "",
+            "TERMINAL": mark if self.language == "exact" else "",
             "TEXT": self.text,
             "WORDS": f"for(const auto& word:x.{self.patterns})add(word);"
             if self.collection
             else f"add(x.{self.patterns});",
             "LETTER": "word[word.size()-1-i]" if reverse else "word[i]",
-            "MARK": "out[v]=v;" if self.language != "exact" else "",
+            "MARK": mark if self.language != "exact" else "",
             "READ": "n-i" if reverse else "i-1",
-            "LINK": "if(out[f])out[v]=out[f];" if self.pack else "if(!out[v])out[v]=out[f];",
+            "LINK": link,
             "STEP": step,
             "ALPHABET": json.dumps(self.alphabet),
         }.items():
@@ -93,11 +145,35 @@ class DictionaryFold:
 
 
 def infer_dictionary(schema, oracle, seed, log):
-    if schema.kind not in ("int", "int64") or schema.domain.constraints:
+    if schema.kind not in ("int", "int64", "modular") or schema.domain.constraints:
         return []
     fields = schema.fields
     keys = [k for k in fields if k not in schema.lengths]
     if len(keys) != 2 or any(schema.small_bounds(k)[1] > 64 for k in schema.lengths):
+        return []
+    if schema.kind == "modular":
+        from state_summary import samples
+
+        if len(fields) != 3:
+            return []
+        for t, w in (keys, keys[::-1]):
+            item = fields[w].get("element", {})
+            if (
+                item.get("type") != "word"
+                or fields[t]["type"] not in ("int", "int64")
+                or fields[t]["min"] < 0
+            ):
+                continue
+            alphabet = "".join(sorted(set(item["alphabet"])))
+            depth = item["max_size"]
+            top = schema.small_bounds(t)[1]
+            if not 1 <= depth <= 16 or top > 16 or len(alphabet) ** top > 32768:
+                return []
+            models = [
+                DictionaryFold(t, w, lang, False, True, alphabet, schema.output["modulus"], depth)
+                for lang in ("exact", "prefix", "suffix")
+            ]
+            return identify(schema, oracle, models, samples(schema, seed, 64), log)
         return []
     alphabets = []
     for key in keys:

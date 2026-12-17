@@ -89,12 +89,15 @@ class Quotient:
         for key, v in dp.items():
             if all(a.accepts(t, b) for a, t, b in zip(self.axes, key, limits, strict=True)):
                 result = o.merge(result, v)
+        return self.read(obj, result)
+
+    def read(self, obj, result):
         if result is None:
-            return self.fallback if o.optimize else 0
-        if self.readout != "direct":
-            total = sum(o.weight(obj, i) for i in range(n))
-            return total - result * (2 if self.readout == "difference" else 1)
-        return result
+            return self.fallback if self.objective.optimize else 0
+        if self.readout == "direct":
+            return result
+        total = sum(self.objective.weight(obj, i) for i in range(obj[self.length]))
+        return total - result * (2 if self.readout == "difference" else 1)
 
     def plans(self, schema):
         n = schema.fields[self.length]["max"]

@@ -187,3 +187,128 @@ def structural_models(schema):
                     yield Distribution(key, spec["length"], strict)
             if item["type"] == "int" and 0 <= item["min"] <= item["max"] <= 3:
                 yield Depletion(key, spec["length"], item["max"])
+
+
+@dataclass(frozen=True)
+class PairReduction:
+    """Reduce independent groups by probabilistically keeping one representative."""
+
+    field: str
+    balanced: bool
+    logarithmic: bool
+    slope: float
+    bias: float
+
+    def describe(self):
+        return dict(topology="pair reduction", operator="log odds", **asdict(self))
+
+    def evaluate(self, x):
+        from math import exp, log
+
+        values = x[self.field]
+        score = list(map(log, values)) if self.logarithmic else values
+
+        def visit(l, r):
+            if r - l == 1:
+                return {l: 1.0}
+            m = l + (1 << ((r - l - 1).bit_length() - 1)) if self.balanced else r - 1
+            a, b = visit(l, m), visit(m, r)
+            out = dict.fromkeys(a.keys() | b.keys(), 0.0)
+            for i, u in a.items():
+                for j, v in b.items():
+                    t = self.bias + self.slope * (score[j] - score[i])
+                    p = 0 if t > 700 else 1 / (1 + exp(t))
+                    out[i] += u * v * p
+                    out[j] += u * v * (1 - p)
+            return out
+
+        dist = visit(0, len(values))
+        return [dist[i] for i in range(len(values))]
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.field]["length"]]["max"]
+        if s.exponential:
+            n = 1 << n
+        yield Plan("pair-reduction", "O(N²)", 6 * n * n, 3 * n, 48 * n + s.input_bytes(), "long double")
+
+    def cpp(self, plan):
+        score = f"x.{self.field}[i]"
+        if self.logarithmic:
+            score = f"logl({score})"
+        order = (
+            "for(int d=1;d<n;d*=2)for(int l=0;l+d<n;l+=2*d)" if self.balanced else "for(int l=0,d=1;d<n;++d)"
+        )
+        end = "min(n,l+2*d)" if self.balanced else "d+1"
+        return f"""Answer solve(const Input& x){{
+            int n=x.{self.field}.size();
+            Answer mass(n,1),next(n),score(n);
+            for(int i=0;i<n;++i)score[i]={score};
+            // 左右の代表が選ばれる確率の積を、二者の選択確率で配分する。
+            {order}{{
+                int m=l+d,r={end};
+                fill(next.begin()+l,next.begin()+r,0);
+                for(int i=l;i<m;++i)for(int j=m;j<r;++j){{
+                    long double t={self.bias}L+({self.slope}L)*(score[j]-score[i]);
+                    long double q=expl(-abs(t)), w=mass[i]*mass[j]/(1+q);
+                    next[i]+=t>0?w*q:w;
+                    next[j]+=t>0?w:w*q;
+                }}
+                copy(next.begin()+l,next.begin()+r,mass.begin()+l);
+            }}
+            return mass;
+        }}"""
+
+
+def infer_reduction(s, oracle, seed, log_event):
+    from math import log
+
+    from identify import identify
+    from state_summary import samples
+
+    if len(s.fields) != 2 or s.domain.constraints or s.output.get("offset"):
+        return []
+    n = s.output["length"]
+    if n not in s.lengths or s.exponential != s.output.get("power_of_two", False):
+        return []
+    (key,) = set(s.fields) - {n}
+    f = s.fields[key]
+    if f["type"] != "array" or f.get("offset") or f["element"]["type"] not in ("int", "int64", "real"):
+        return []
+    lo, hi = s.small_bounds(n)
+    pair = 1 if s.exponential else 2
+    if not (
+        lo <= pair
+        and 4 <= (1 << hi if s.exponential else hi) <= 128
+        and (s.exponential or s.fields[n]["min"] >= 1)
+    ):
+        return []
+    a, b = s.small_bounds(key + "[$i]")
+    if b <= a:
+        return []
+
+    def odds(u, v):
+        left, right = oracle.ask({n: pair, key: [u, v]})
+        if min(left, right) > 0:
+            return log(right) - log(left)
+
+    bias = odds(a, a)
+    if bias is None:
+        return []
+    for v in (b, a + (b - a) // 2, a + 1):
+        if not a < v <= b:
+            continue
+        y = odds(a, v)
+        if y is not None and abs(y) < 40:
+            break
+    else:
+        return []
+    models = []
+    for logarithmic in (False, True):
+        if logarithmic and f["element"]["min"] <= 0:
+            continue
+        delta = log(v) - log(a) if logarithmic else v - a
+        if not delta or y == bias:
+            continue
+        for balanced in (True, False):
+            models.append(PairReduction(key, balanced, logarithmic, (y - bias) / delta, bias))
+    return identify(s, oracle, models, samples(s, seed, 36), log_event)

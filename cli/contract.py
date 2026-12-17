@@ -71,7 +71,16 @@ TYPES = {
     "bool": "bool",
     "modular": "long long",
     "vector": "vector<long long>",
+    "real_vector": "vector<long double>",
 }
+
+
+def cpp_char(c):
+    return f"'{c}'" if c.isalnum() else str(ord(c))
+
+
+def extent(spec, n):
+    return (1 << n) if spec.get("power_of_two") else n + spec.get("offset", 0)
 
 
 class Schema:
@@ -96,7 +105,9 @@ class Schema:
                 "invalid Boolean labels",
             )
         self.witness = self.output.get("checker")
-        if self.kind == "string" or self.witness:
+        self.vector = self.kind in ("vector", "real_vector")
+        self.floating = self.kind in ("real", "real_vector")
+        if self.witness:
             require(
                 self.kind == "string"
                 and self.witness == "common_subsequence"
@@ -110,7 +121,7 @@ class Schema:
                 and 2 <= self.output["modulus"] <= 2**31 - 1,
                 "invalid modulus",
             )
-        if self.kind == "real":
+        if self.floating:
             require(self.output.get("compare") == "tolerance", "real output requires tolerance")
             require(all(math.isfinite(x) and x >= 0 for x in self.tolerances), "invalid tolerance")
         else:
@@ -136,6 +147,13 @@ class Schema:
                 element = spec["element"]
                 axis = self.fields[spec["length"]]
                 offset = spec.get("offset", 0)
+                if spec.get("power_of_two"):
+                    require(
+                        not offset
+                        and 0 <= axis["min"] <= axis["max"] <= 30
+                        and element["type"] in ("int", "int64", "real"),
+                        "invalid power-of-two length",
+                    )
                 require(
                     type(offset) is int
                     and -(2**31) < offset < 2**31
@@ -249,7 +267,8 @@ class Schema:
                 require(repeat == expected, f"incorrect repeat for {ref}")
                 if repeat:
                     require(
-                        self.row_offset(row) == self.fields[name].get("offset", 0),
+                        self.row_offset(row) == self.fields[name].get("offset", 0)
+                        and self.row_spec(row).get("power_of_two") == self.fields[name].get("power_of_two"),
                         "different lengths in one row",
                     )
                 if self.columns[ref]["type"] == "row" and "length" in self.columns[ref]:
@@ -262,7 +281,7 @@ class Schema:
                     require(length in seen, "read string length first")
                 seen.add(ref)
         require(seen == set(self.columns), "incomplete layout")
-        if self.kind == "vector":
+        if self.vector:
             k = self.output["length"]
             shift = self.output.get("offset", 0)
             require(type(shift) is int and -(2**31) < shift < 2**31, "invalid output offset")
@@ -275,9 +294,19 @@ class Schema:
                     and self.fields[k]["min"] + shift >= 0,
                     "unknown vector length",
                 )
-        self.shifted = any(f.get("offset") for f in self.fields.values() if f["type"] == "array") or (
-            self.kind == "vector"
-            and (isinstance(self.output["length"], int) or bool(self.output.get("offset")))
+        self.exponential = any(f.get("power_of_two") for f in self.fields.values())
+        if self.output.get("power_of_two"):
+            require(
+                self.kind == "real_vector" and type(k) is str and not shift and self.fields[k]["max"] <= 30,
+                "invalid power-of-two output length",
+            )
+        self.shifted = (
+            self.exponential
+            or any(f.get("offset") for f in self.fields.values() if f["type"] == "array")
+            or (
+                self.kind == "vector"
+                and (isinstance(self.output["length"], int) or bool(self.output.get("offset")))
+            )
         )
         from domains import Domain
 
@@ -315,23 +344,26 @@ class Schema:
         return n, key, parameters
 
     def answer_size(self, obj=None):
-        if self.kind != "vector":
+        if not self.vector:
             return 1
         k = self.output["length"]
         if type(k) is int:
             return k
-        return (obj[k] if obj is not None else self.small_bounds(k)[1]) + self.output.get("offset", 0)
+        return extent(self.output, obj[k] if obj is not None else self.small_bounds(k)[1])
 
     def output_limit(self, obj, memory):
         # A signed int64 plus its separator takes at most 21 bytes. Also
         # reserve space for tokenization and conversion in the driver.
         count = self.answer_size(obj)
-        if self.kind == "vector" and count * 160 > memory:
+        if self.vector and count * 160 > memory:
             raise Failure("ProductionTooLarge", "answer would exceed driver memory budget")
-        return max(1 << 20, 21 * count + 2)
+        return max(1 << 20, (48 if self.floating else 21) * count + 2)
+
+    def row_spec(self, row):
+        return self.fields[row["read"][0].partition("[")[0]]
 
     def row_offset(self, row):
-        return self.fields[row["read"][0].partition("[")[0]].get("offset", 0)
+        return self.row_spec(row).get("offset", 0)
 
     @staticmethod
     def word_bounds(spec, production):
@@ -370,7 +402,7 @@ class Schema:
         size = 0
         for spec in self.fields.values():
             if spec["type"] in ("array", "string"):
-                count = maximum(spec["length"]) + spec.get("offset", 0)
+                count = extent(spec, maximum(spec["length"]))
                 if spec["type"] == "string":
                     size += 4 * count
                 elif spec["element"]["type"] == "word":
@@ -400,7 +432,7 @@ class Schema:
 
     def refs(self, obj):
         for row in self.data["input"]:
-            for i in range(obj[row["repeat"]] + self.row_offset(row) if "repeat" in row else 1):
+            for i in range(extent(self.row_spec(row), obj[row["repeat"]]) if "repeat" in row else 1):
                 yield i, row["read"]
 
     def _build(self, get):
@@ -688,11 +720,13 @@ class Schema:
         if len(values) != expected:
             raise Failure("InvalidOutput", f"expected {expected} tokens, got {len(values)}")
         try:
-            if self.kind == "real":
-                x = float(values[0])
-                if not math.isfinite(x):
+            if self.kind == "string":
+                return values[0]
+            if self.floating:
+                xs = list(map(float, values))
+                if not all(map(math.isfinite, xs)):
                     raise ValueError
-                return x
+                return xs if self.vector else xs[0]
             if self.kind == "vector":
                 items = list(map(int, values))
                 if "modulus" in self.output and any(not 0 <= v < self.output["modulus"] for v in items):
@@ -716,8 +750,12 @@ class Schema:
             raise Failure("InvalidOutput", "invalid or non-finite answer") from None
 
     def same(self, x, y):
-        if self.kind == "real":
+        if self.floating:
             absolute, relative = self.tolerances
+            if self.vector:
+                return len(x) == len(y) and all(
+                    math.isclose(a, b, abs_tol=absolute, rel_tol=relative) for a, b in zip(x, y)
+                )
             return math.isclose(x, y, abs_tol=absolute, rel_tol=relative)
         return x == y
 
@@ -745,9 +783,10 @@ class Schema:
             if "repeat" in row:
                 offset = self.row_offset(row)
                 n = row["repeat"] + (f"{offset:+d}LL" if offset else "")
+                n = f"(1LL << x.{n})" if self.row_spec(row).get("power_of_two") else "x." + n
                 for key in dict.fromkeys(ref.partition("[")[0] for ref in row["read"]):
-                    lines.append(f"x.{key}.resize(x.{n});")
-                lines.append(f"for (long long i = 0; i < x.{n}; ++i) {{")
+                    lines.append(f"x.{key}.resize({n});")
+                lines.append(f"for (long long i = 0; i < {n}; ++i) {{")
             for ref in row["read"]:
                 spec = self.columns[ref]
                 if ref in self.graphs:
@@ -774,13 +813,15 @@ class Schema:
             if "repeat" in row:
                 lines.append("}")
         lines.extend(["return x;", "}", "void print_answer(const Answer& answer) {"])
+        if self.floating and self.vector:
+            lines.append("cout<<setprecision(20);")
         if self.labels:
             lines.append(f'cout<<(answer?"{self.labels[1]}":"{self.labels[0]}")<<char(10);')
-        elif self.kind == "vector" and self.output.get("line") == "space":
+        elif self.vector and self.output.get("line") == "space":
             lines.append(
                 """for(size_t i=0;i<answer.size();++i){if(i)cout<<' ';cout<<answer[i];}cout<<char(10);"""
             )
-        elif self.kind == "vector":
+        elif self.vector:
             lines.append(r"for (auto x : answer) cout << x << '\n';")
         else:
             lines.append(r"cout << setprecision(20) << answer << '\n';")

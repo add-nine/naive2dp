@@ -1,6 +1,7 @@
 """Building blocks shared by additive constraints and pairwise exclusions."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from choices import columns, make_rows, ref
 from indexed import Algebra, Column, combine
@@ -121,9 +122,76 @@ def objectives(layout, schema, pairs=False):
             yield Objective(Algebra.MIN, score)
 
 
-def observations(schema, oracle):
-    for key in sorted(oracle.observed.intersection(oracle.cache)):
-        yield schema.parse(key), oracle.cache[key]
+def subset_sums(values):
+    """Index totals by the bit mask of selected rows, including the empty set."""
+    sums = [0]
+    for v in values:
+        sums += [s + v for s in sums]
+    return sums
+
+
+class SubsetProbe:
+    """Evaluate many guards and objectives on one short input (at most eight rows)."""
+
+    def __init__(self, obj, n):
+        assert 0 <= n <= 8
+        self.obj = obj
+        self.n = n
+        self.sums = {}
+        self.last_axes = None
+        self.allowed = None
+
+    def totals(self, column):
+        if column not in self.sums:
+            values = (column.value(self.obj, i) if column else 1 for i in range(self.n))
+            self.sums[column] = subset_sums(values)
+        return self.sums[column]
+
+    def accepted(self, axes):
+        # Candidates for a given guard are consecutive. Keep just its bitset.
+        if self.last_axes != axes:
+            masks = (1 << (1 << self.n)) - 1
+            for axis in axes:
+                limit = axis.limit(self.obj, self.n)
+                sums = self.totals(axis.column)
+                masks &= sum(1 << i for i, v in enumerate(sums) if axis.accepts(v, limit))
+            self.last_axes, self.allowed = axes, masks
+        return self.allowed
+
+    def evaluate(self, masks, objective, skip=1, take=1):
+        if not masks:
+            return objective.missing
+        if objective.algebra == Algebra.REACH:
+            return 1
+        if objective.algebra == Algebra.COUNT:
+            if skip == take == 1:
+                count = masks.bit_count()
+            else:
+                # Every k-subset has the same multiplicity, independent of the guard.
+                count = sum(
+                    c * skip ** (self.n - k) * take**k
+                    for k, c in enumerate(cardinalities(masks, self.n))
+                    if c
+                )
+            return count % objective.modulus if objective.modulus else count
+        totals = self.totals(objective.score)
+        optimum = min if objective.algebra == Algebra.MIN else max
+        return optimum(totals[i] for i in set_bits(masks))
+
+
+def set_bits(bits):
+    while bits:
+        bit = bits & -bits
+        yield bit.bit_length() - 1
+        bits -= bit
+
+
+@lru_cache(maxsize=128)
+def cardinalities(masks, n):
+    counts = [0] * (n + 1)
+    for mask in set_bits(masks):
+        counts[mask.bit_count()] += 1
+    return tuple(counts)
 
 
 def learnable(schema, obj):

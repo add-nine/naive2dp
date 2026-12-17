@@ -6,6 +6,7 @@ from itertools import permutations, product
 from math import atan2, gcd
 
 from choices import columns, make_rows, ref
+from contract import cpp_char
 from identify import identify
 from indexed import Column, Plan
 from linear_fit import linear_cpp
@@ -382,7 +383,7 @@ def infer_chains(schema, oracle, seed, log):
     rng = random.Random(seed ^ 0xED65)
     models = list(proposals(schema, oracle, rng))
     if not models:
-        return []
+        return infer_reachability(schema, oracle, seed, log)
     return identify(schema, oracle, models, probes(schema, rng, models), log)
 
 
@@ -415,3 +416,116 @@ def probes(schema, rng, models):
                     updates.append((limit, min(b, max(a, value))))
                 obj.update(make_rows((r, t), updates))
         yield obj
+
+
+@dataclass(frozen=True)
+class Reachability:
+    length: str
+    matrix: str
+    symbol: str
+    count: int | str
+
+    def describe(self):
+        return dict(topology="chains", relation="reachability", **asdict(self))
+
+    def evaluate(self, x):
+        n = x[self.length]
+        k = self.count if isinstance(self.count, int) else x[self.count]
+        # A set lies on one walk iff every pair is comparable by reachability.
+        a = [[i == j or v == self.symbol for j, v in enumerate(row)] for i, row in enumerate(x[self.matrix])]
+        for v in range(n):
+            for i in range(n):
+                if a[i][v]:
+                    for j in range(n):
+                        a[i][j] |= a[v][j]
+        sets = {0}
+        for i in range(n):
+            allowed = sum(1 << j for j in range(i) if a[i][j] or a[j][i])
+            sets |= {m | 1 << i for m in sets if not m & ~allowed}
+        live = {0}
+        for _ in range(min(n, k)):
+            live = {s | t for s in live for t in sets}
+            if len(live) == 1 << n:
+                return n
+        return max(m.bit_count() for m in live)
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+        k = min(n, self.count if isinstance(self.count, int) else s.fields[self.count]["max"])
+        edges = n * n + 4 * n
+        yield Plan(
+            "chain-flow",
+            "O(K N² log N)",
+            edges * (1 + k * n.bit_length()),
+            edges,
+            192 * edges + s.input_bytes() + 65536,
+        )
+
+    def cpp(self, plan):
+        k = self.count if isinstance(self.count, int) else f"min<long long>(n,x.{self.count})"
+        return f"""#include <atcoder/scc>
+        #include <atcoder/mincostflow>
+        Answer solve(const Input& x){{
+            int n=x.{self.length}, k={k};
+            atcoder::scc_graph g(n);
+            auto edges=[&](auto add){{
+                for(int i=0;i<n;++i)for(int j=0;j<n;++j)if(x.{self.matrix}[i][j]=={cpp_char(self.symbol)})add(i,j);
+            }};
+            edges([&](int i,int j){{g.add_edge(i,j);}});
+            // 同じ強連結成分は一度の訪問で全頂点を通れる。
+            auto groups=g.scc();
+            int m=groups.size(),s=2*m,t=s+1;
+            vector<int> id(n),pos(m+1);
+            atcoder::mcf_graph<int,long long> flow(t+1);
+            for(int i=0;i<m;++i){{
+                for(int v:groups[i])id[v]=i;
+                pos[i+1]=pos[i]+groups[i].size();
+                // 飛ばした頂点数を費用とし、各成分の初回だけ無料で通す。
+                flow.add_edge(s,2*i,k,pos[i]);
+                flow.add_edge(2*i,2*i+1,1,0);
+                flow.add_edge(2*i,2*i+1,k,pos[i+1]-pos[i]);
+                flow.add_edge(2*i+1,t,k,n-pos[i+1]);
+            }}
+            edges([&](int u,int v){{
+                int i=id[u],j=id[v];
+                if(i!=j)flow.add_edge(2*i+1,2*j,k,pos[j]-pos[i+1]);
+            }});
+            return 1LL*n*k-flow.flow(s,t,k).second;
+        }}"""
+
+
+def infer_reachability(s, oracle, seed, log):
+    from state_summary import samples
+
+    if s.kind not in ("int", "int64") or s.domain.constraints or len(s.fields) not in (2, 3):
+        return []
+    for name, f in s.fields.items():
+        if f["type"] != "array" or f["element"]["type"] != "string":
+            continue
+        n = f["length"]
+        elem = f["element"]
+        _, hi = s.small_bounds(n)
+        if (
+            f.get("offset")
+            or elem.get("offset")
+            or elem["length"] != n
+            or len(set(elem["alphabet"])) != 2
+            or len(elem["alphabet"]) != 2
+            or not 4 <= hi <= 8
+            or s.fields[n]["min"] < 1
+        ):
+            return []
+        params = set(s.fields) - {name, n}
+        models = []
+        for symbol, off in permutations(elem["alphabet"]):
+            if params:
+                k = next(iter(params))
+                if s.fields[k]["type"] not in ("int", "int64") or s.fields[k]["min"] < 0:
+                    return []
+            else:
+                k = oracle.ask({n: hi, name: [off * hi] * hi})
+                if not 1 <= k < hi:
+                    continue
+            models.append(Reachability(n, name, symbol, k))
+        return identify(s, oracle, models, samples(s, seed, 48), log)
+    return []

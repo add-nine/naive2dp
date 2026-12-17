@@ -6,6 +6,7 @@ from random import Random
 from choices import columns, ref
 from cost_automaton import Costs, CostScan, schedule, separating_tails
 from history import matches_observations
+from identify import observations
 from residual import Unobservable, Unsupported, discover
 
 
@@ -185,14 +186,14 @@ def recover(schema, oracle, c, rng):
         if witness := monotone_witness(machine, c, test):
             return witness
 
-        def observations():
+        def witnesses():
             yield from examples
-            for text in sorted(oracle.observed.intersection(oracle.cache)):
-                tags, rows = c.unpack(schema.parse(text))
+            for obj, y in observations(schema, oracle):
+                tags, rows = c.unpack(obj)
                 if low <= len(tags) <= high:
-                    yield tags, rows, c.direction * oracle.cache[text] + c.bias(rows)
+                    yield tags, rows, c.direction * y + c.bias(rows)
 
-        for tags, rows, value in observations():
+        for tags, rows, value in witnesses():
             oracle.budget.remaining()
             predicted, path = c.optimum(machine, tags, rows)
             if predicted == value:

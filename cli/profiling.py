@@ -147,7 +147,7 @@ def profile(schema, oracle, args, meta, binary_hash):
             schema.small = trial_ranges
             if schema.input_bytes(small=True) > args.memory:
                 break
-            if schema.kind == "vector" and schema.answer_size() * 64 > args.memory:
+            if schema.vector and schema.answer_size() * 64 > args.memory:
                 break
             started = time.monotonic()
             count = 0

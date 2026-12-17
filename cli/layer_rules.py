@@ -142,7 +142,7 @@ class RangePlan:
             3 * self.size + 1,
             schema.input_bytes() + 24 * self.size + 8,
             "long long",
-            ("modular addition",),
+            ("modular addition",) if self.mod else ("min/max over nested ranges",),
         )
 
     def describe(self):
@@ -328,3 +328,96 @@ def quotient_plan(s, f, keys, j, terms, initial, finish, length, steps, base, mo
     {finish}
     """
     return RangePlan(f, keys[j], steps, count, mod, code, "equality-quotient", axes)
+
+
+def extrema_plan(s, f, body, initial, finish):
+    """Factor min/max over a moving cutoff out of the per-state search."""
+    from recursive_ir import render
+
+    check(not f.prefix and f.result == "long long" and initial == ("0", "0"))
+    check(all(t == "int" for t, _ in f.params) and len(body) >= 4)
+    (_, pos), (_, cut) = f.params
+    start, *decl, loop, end = body
+    check(start[0] == "if" and isinstance(start[1], tuple) and start[1][:2] == ("==", pos))
+    n = start[1][2]
+    low, steps = bounds(field_ref(s, f, n))
+    check(1 <= low <= steps < 2**30 and loop[0] == "range")
+    _, key, lo, test, block = loop
+    check(lo in (pos, "0") and test == ("<", key, n) and block)
+    check(len({key, pos, cut, f.input}) == 4 and end[0] == "return")
+    acc = end[1]
+    check(decl and decl[0][:3] == ("let", "long long", acc))
+    guard = block[-1]
+    check(guard[0] == "if" and guard[1] in ((">=", key, cut), ("<=", key, cut)))
+    update = one(guard[2])
+    check(update[:3] == ("write", "=", acc))
+    expr = update[3]
+    check(isinstance(expr, tuple) and expr[0] in ("min", "max") and expr[1] == acc)
+    op, _, score = expr
+    child = ("child", ("+", pos, "1"), key)
+    check(contains(score, child))
+    # The scan and each score must be independent of both the cutoff and the
+    # running optimum. Each cell read must be inside the declared rectangle.
+    local = set()
+
+    def valid(e, allow_child=False):
+        if e == child:
+            return allow_child
+        if isinstance(e, str):
+            return bool(literal(e) or e in local or e in (key, pos))
+        if e[0] == "at":
+            col = e[1]
+            if isinstance(col, tuple):
+                if col[0] != "at" or col[2] not in (pos, key):
+                    return False
+                field = field_ref(s, f, col[1])
+                item = field.get("element", {})
+                if item.get("type") != "row" or item.get("length") != field.get("length"):
+                    return False
+            else:
+                field = field_ref(s, f, col)
+            return (
+                field["type"] == "array"
+                and not field.get("offset")
+                and f.input + "." + field["length"] == n
+                and e[2] in (pos, key)
+            )
+        return e[0] in ("+", "-", "*", "u-", "abs", "min", "max", "==", "!=", ">", "<", ">=", "<=") and all(
+            valid(arg, allow_child) for arg in e[1:]
+        )
+
+    base = one(start[2])
+    check(base[0] == "return")
+    for e in (base[1], decl[0][3]):
+        check(literal(e) or isinstance(e, tuple) and e[0] == "u-" and literal(e[1]))
+    for node in decl[1:]:
+        check(node[0] == "let" and node[2] not in {pos, cut, key, acc, f.input} and literal(node[3]))
+        local.add(node[2])
+    for node in block[:-1]:
+        if node[0] == "if":
+            check(valid(node[1]))
+            node = one(node[2])
+        check(node[0] == "write" and node[2] in local and valid(node[3]))
+    check(valid(score, allow_child=True))
+    suffix = guard[1][0] == ">="
+    walk = f"{n}-1;{cut}>=0;--{cut}" if suffix else f"0;{cut}<{n};++{cut}"
+    code = f"""
+    vector<long long> n2_row({n},{cpp(base[1])}), n2_values({n});
+    for(int {pos}={n}-1;{pos}>=0;--{pos}){{
+        {" ".join(render(decl, (0, 1), False))}
+        fill(n2_values.begin(),n2_values.end(),{acc});
+        auto n2_next=[&](int,int j){{return n2_row[j];}};
+        // 各候補の値を一度だけ計算し、境界を動かして最適値を更新する。
+        for(int {key}={lo};{key}<{n};++{key}){{
+            {" ".join(render(block[:-1], (0, 1), False))}
+            n2_values[{key}]={cpp(score)};
+        }}
+        for(int {cut}={walk}){{
+            {acc}={op}({acc},n2_values[{cut}]);
+            n2_row[{cut}]={acc};
+        }}
+    }}
+    auto n2_answer=n2_row[0];
+    {finish}
+    """
+    return RangePlan(f, pos, steps, steps, 0, code, "range-extremum", (cut,))

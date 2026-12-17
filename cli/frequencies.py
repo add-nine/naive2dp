@@ -8,8 +8,9 @@ from random import Random
 from choices import columns, ref
 from identify import identify
 from indexed import Plan
+from linear_fit import solve_mod
 from recurrence import weighted_sum
-from state_summary import samples, solve_mod
+from state_summary import samples
 
 
 @dataclass(frozen=True)
@@ -227,6 +228,12 @@ def carries(schema, oracle, n, col):
 
 
 def infer_frequencies(schema, oracle, seed, log):
+    if (
+        schema.kind == "modular"
+        and (not schema.lengths or schema.integer_sequence())
+        and (models := infer_blocks_from_counts(schema, oracle, seed, log))
+    ):
+        return models
     if schema.kind != "modular" or schema.domain.structural or len(schema.lengths) != 1:
         return []
     cols = columns(schema)
@@ -254,3 +261,121 @@ def infer_frequencies(schema, oracle, seed, log):
             yield x
 
     return identify(schema, oracle, models, probes(), log)
+
+
+@dataclass(frozen=True)
+class Multiplicities:
+    fields: tuple
+    array: str
+    weights: tuple
+    mod: int
+
+    def describe(self):
+        return dict(topology="shuffle", operator="block series", **asdict(self))
+
+    def evaluate(self, x):
+        from math import comb
+
+        counts = x[self.array] if self.array else [x[k] for k in self.fields]
+        dp = [1]
+        for m in counts:
+            nxt = [0] * (len(dp) + m)
+            for i, u in enumerate(dp):
+                for j, v in enumerate(self.weights[m]):
+                    nxt[i + j] = (nxt[i + j] + u * v * comb(i + j, j)) % self.mod
+            dp = nxt
+        return sum(dp) % self.mod
+
+    def plans(self, s):
+        count = s.fields[s.fields[self.array]["length"]]["max"] if self.array else len(self.fields)
+        n = count * (len(self.weights) - 1)
+        yield Plan(
+            "block-shuffle",
+            "O(total²)",
+            4 * (n + 1) ** 2,
+            (n + 1) ** 2 + 2 * n,
+            4 * (n + 1) ** 2 + 48 * (n + 1) + s.input_bytes(),
+            "modint",
+        )
+
+    def cpp(self, plan):
+        counts = (
+            f"x.{self.array}"
+            if self.array
+            else "vector<long long>{" + ", ".join("x." + k for k in self.fields) + "}"
+        )
+        rows = ",\n".join(
+            "{" + ", ".join(str(v if v <= self.mod // 2 else v - self.mod) for v in row) + "}"
+            for row in self.weights
+        )
+        return f"""#include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            const auto& counts={counts};
+            int total=accumulate(counts.begin(),counts.end(),0);
+            vector choose(total+1,vector<Mint>(total+1));
+            for(int i=0;i<=total;++i){{
+                choose[i][0]=1;
+                for(int j=1;j<=i;++j)choose[i][j]=choose[i-1][j-1]+choose[i-1][j];
+            }}
+            // weight[m][j] は同じ種類の m 個を j ブロックに分けるときの重み。
+            const Mint weight[][{len(self.weights)}]={{{rows}}};
+            vector<Mint> dp(1,1);
+            for(int m:counts){{
+                vector<Mint> next(dp.size()+m);
+                // 新しいブロックを差し込む位置を選ぶ。
+                for(int i=0;i<int(dp.size());++i)for(int j=0;j<=m;++j)
+                    next[i+j]+=dp[i]*weight[m][j]*choose[i+j][j];
+                dp.swap(next);
+            }}
+            return accumulate(dp.begin(),dp.end(),Mint(0)).val();
+        }}"""
+
+
+def infer_blocks_from_counts(s, oracle, seed, log):
+    from renewal import deconvolve
+
+    if s.domain.constraints or (s.lengths and s.small_bounds(next(iter(s.lengths)))[1] > 16):
+        return []
+    fields = tuple(s.fields)
+    array = ""
+    if layout := s.integer_sequence():
+        n, array, _ = layout
+        item = s.fields[array]["element"]
+        lo, hi = s.small_bounds(n)
+        if not lo <= 1 <= hi or hi < 3 or s.small_bounds(array + "[$i]") != (0, item["max"]):
+            return []
+        fields = ()
+
+        def single(m):
+            return {n: 1, array: [m]}
+    elif len(fields) >= 3 and all(v["type"] in ("int", "int64") and v["min"] == 0 for v in s.fields.values()):
+        name = max(fields, key=lambda k: s.small_bounds(k)[1])
+        item = s.fields[name]
+        if any(s.small_bounds(k)[0] or s.fields[k]["max"] != item["max"] for k in fields):
+            return []
+        if s.small_bounds(name)[1] != item["max"] or sum(s.small_bounds(k)[1] > 0 for k in fields) < 3:
+            return []
+
+        def single(m):
+            return {k: m if k == name else 0 for k in fields}
+    else:
+        return []
+    d = item["max"]
+    if item["min"] != 0 or not 2 <= d <= 32:
+        return []
+    mod = s.output["modulus"]
+    # Single-colour responses give 1/(1-W). Interleave sequences of blocks
+    # using the recovered W and test the result on mixed multiplicities.
+    y = [1] + [oracle.ask(single(i)) for i in range(1, d + 1)]
+    if not y[1]:
+        return []
+    w = deconvolve(y, mod)
+    weights = [(1,)]
+    for i in range(1, d + 1):
+        weights.append(
+            (0,)
+            + tuple(sum(w[i - t] * weights[t][j - 1] for t in range(j - 1, i)) % mod for j in range(1, i + 1))
+        )
+    model = Multiplicities(fields, array, tuple(weights), mod)
+    return identify(s, oracle, [model], samples(s, seed, 32), log)

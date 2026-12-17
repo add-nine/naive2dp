@@ -7,10 +7,10 @@ from pathlib import Path
 from random import Random
 
 from history import matches_observations
+from identify import observations
 from indexed import Plan
 from linear_fit import fit_integer
 from residual import Unobservable, Unsupported, discover
-from subset import observations
 
 
 def initializer(xs):
@@ -33,11 +33,12 @@ class Tree:
             g[b - self.base].append(a - self.base)
         return g
 
-    def generate(self, rule, read):
+    def generate(self, rule, read, answer="long long ans = 0;"):
         text = Path(__file__).with_suffix(".cpp.in").read_text()
         return (
             text.replace("@RULE", rule)
             .replace("@READ", read)
+            .replace("@ANSWER", answer)
             .replace("@N", self.n)
             .replace("@EDGES", self.edges)
             .replace("@BASE", str(self.base))
@@ -399,6 +400,8 @@ def probe_contexts(schema, oracle):
 
 
 def infer_reroot(schema, oracle, log):
+    if "modulus" in schema.output and len(schema.fields) == 2 and len(schema.graphs) == 1:
+        return infer_shuffles(schema, oracle, log)
     if spec := layout(schema):
         tree, lo, hi = spec
         rng = Random(2921)
@@ -413,4 +416,101 @@ def infer_reroot(schema, oracle, log):
                 if matches_observations(schema, model, oracle):
                     log("reroot", stages=model.describe()["stages"], states=len(model.machine.edges))
                     return [model]
+    return []
+
+
+@dataclass(frozen=True)
+class Shuffles:
+    tree: Tree
+    mod: int
+    readout: str
+    scale: int = 1
+
+    def describe(self):
+        return dict(topology="reroot", operator="shuffle", **asdict(self))
+
+    def evaluate(self, x):
+        from math import comb
+
+        g = self.tree.graph(x)
+
+        def visit(u, parent):
+            size, ways = 0, 1
+            for v in g[u]:
+                if v != parent:
+                    k, y = visit(v, u)
+                    size += k
+                    ways = ways * y * comb(size, k) % self.mod
+            return size + 1, ways
+
+        a = [visit(i, -1)[1] * self.scale % self.mod for i in range(len(g))]
+        return a if self.readout == "vector" else a[0] if self.readout == "first" else sum(a) % self.mod
+
+    def plans(self, schema):
+        n = schema.fields[self.tree.n]["max"]
+        yield Plan("reroot-shuffle", "O(N)", 40 * n, 10 * n, schema.input_bytes() + 160 * n, "modint")
+
+    def cpp(self, plan):
+        rule = f"""
+        using Mint=atcoder::static_modint<{self.mod}>;
+        vector<Mint> fac(n+1,1),inv(n+1);
+        for(int i=1;i<=n;++i)fac[i]=fac[i-1]*i;
+        inv[n]=fac[n].inv();
+        for(int i=n;i>0;--i)inv[i-1]=inv[i]*i;
+        // 子の順序を保って二つの列を混ぜる方法は、片方の位置を選ぶ組合せになる。
+        struct State{{int size=0; Mint ways=1;}};
+        auto join=[&](State a,State b){{
+            int s=a.size+b.size;
+            return State{{s,a.ways*b.ways*fac[s]*inv[a.size]*inv[b.size]}};
+        }};
+        auto send=[](State a,int){{++a.size;return a;}};"""
+        value = f"(pref[d].ways*{self.scale}).val()"
+        if self.readout == "vector":
+            body = self.tree.generate(rule, f"ans[v]={value};", "Answer ans(n);")
+        else:
+            guard = "if(!v)" if self.readout == "first" else ""
+            body = self.tree.generate(rule, f"{guard} ans=(ans+{value})%{self.mod};")
+        return "#include <atcoder/modint>\n" + body
+
+
+def infer_shuffles(s, oracle, log):
+    from math import gcd, isqrt
+
+    key, spec = next(iter(s.graphs.items()))
+    n = spec["vertices"]
+    tree = Tree(n, key, spec.get("base", 1))
+    low, high = s.small_bounds(n)
+    mod = s.output["modulus"]
+    size = s.fields[n]["max"]
+    if spec["type"] != "tree" or s.domain.constraints or not 1 <= low <= 4 <= high <= 32:
+        return []
+    if size >= mod or any(mod % v == 0 for v in range(2, min(size, isqrt(mod)) + 1)):
+        return []
+    modes = ("sum", "first")
+    if s.kind == "vector":
+        if s.output["length"] != n or s.output.get("offset"):
+            return []
+        modes = ("vector",)
+    # Calibrate a scale on a path and reject accidental equalities by changing the root.
+    path = tree.make([(i - 1, i) for i in range(1, 4)])
+    y = oracle.ask(path)
+    models = []
+    for read in modes:
+        m = Shuffles(tree, mod, read)
+        v = m.evaluate(path)
+        a, b = (y[0], v[0]) if read == "vector" else (y, v)
+        if a and gcd(b, mod) == 1:
+            models.append(replace(m, scale=a * pow(b, -1, mod) % mod))
+    if not models:
+        return []
+    rng = Random(5821)
+    for i in range(12):
+        t = s.draw(rng, i, size=min(8, high))
+        y = oracle.ask(t)
+        models = [m for m in models if m.evaluate(t) == y]
+        if not models:
+            return []
+    if len(models) == 1 and matches_observations(s, models[0], oracle):
+        log("shuffle", readout=models[0].readout, scale=models[0].scale)
+        return models
     return []

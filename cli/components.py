@@ -6,8 +6,9 @@ from math import gcd
 from choices import columns, make_rows, ref
 from identify import identify
 from indexed import Plan
+from linear_fit import solve_mod
 from recurrence import weighted_sum
-from state_summary import samples, solve_mod
+from state_summary import samples
 
 
 @dataclass(frozen=True)

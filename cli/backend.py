@@ -7,6 +7,7 @@ from pathlib import Path
 
 from checker import check_control
 from contract import Failure, require
+from indexed import NoSchedule
 from kernels import Kernel, indexed_portfolio
 from process import ROOT, execute, formatted, toolchain
 from profiling import training_schemas
@@ -160,11 +161,22 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             },
         )
         return formatted(step_source(schema, source, False)), None, set()
+    infeasible = None
+
+    def attempt(infer, *params):
+        nonlocal infeasible
+        try:
+            return infer(*params)
+        except NoSchedule as error:
+            log("infeasible", stage_name=infer.__name__, reason=str(error))
+            infeasible = error
+            return None
+
     if args.analyze or getattr(args, "recursion", None) or getattr(args, "layered", None):
         from continuations import discover, recursive_model
 
         if candidate := getattr(args, "recursion", None):
-            result = recursive_model(schema, candidate, oracle, args, compile_unit, log, report)
+            result = attempt(recursive_model, schema, candidate, oracle, args, compile_unit, log, report)
             if result:
                 code, reference = result
                 return (
@@ -173,7 +185,7 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
                     set(),
                 )
 
-        traced = discover(schema, source, oracle, args, log, compile_unit) if args.analyze else None
+        traced = attempt(discover, schema, source, oracle, args, log, compile_unit) if args.analyze else None
         if traced:
             model, plan, probe = traced
             report.update(
@@ -191,11 +203,7 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
         candidate = getattr(args, "layered", None)
         if candidate:
             plan = candidate.plan(schema)
-            if (
-                plan.operations <= args.max_operations
-                and plan.peak_bytes <= args.memory
-                and plan.live_cells < 2**31
-            ):
+            if plan.fits(args) and plan.live_cells < 2**31:
                 from frontier import Frontier, observe_projection
 
                 info = candidate.describe()
@@ -217,9 +225,10 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
                     None,
                     probes,
                 )
+            infeasible = NoSchedule("layered recurrence exceeds production limits")
             log(
                 "recursion",
-                declined="ProductionTooLarge",
+                declined=infeasible.kind,
                 operations=plan.operations,
                 bytes=plan.peak_bytes,
             )
@@ -235,7 +244,10 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             log("search-ranges", ranges=window.small)
         try:
             with oracle.window(window):
-                found = search(window, oracle, args, log, extra)
+                if window is schema:
+                    found = attempt(search, window, oracle, args, log, extra)
+                else:
+                    found = search(window, oracle, args, log, extra)
         except Failure as error:
             if window is schema or error.kind not in (
                 "OracleRangeInsufficient",
@@ -280,6 +292,8 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
 
     adapter = scalar_adapter(schema, source, args)
     if adapter is None:
+        if infeasible:
+            raise infeasible
         raise Failure("GrammarExhausted", "no model consistent with the observations and contract")
     engine = compile_unit(adapter, "derive")
     env = dict(os.environ, NAIVE2DP_CLANG_FORMAT=toolchain()[1], NAIVE2DP_EXPLAIN="1")
@@ -287,6 +301,8 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
         [engine], "", oracle.budget.remaining(), args.memory, "Derivation", 16 << 20, env
     )
     if not cpp.startswith("// naive2dp:"):
+        if infeasible:
+            raise infeasible
         raise Failure("GrammarExhausted", diagnostic)
     for line in diagnostic.splitlines():
         if line.startswith("n2dp-plan "):

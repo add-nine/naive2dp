@@ -10,6 +10,7 @@
 |---|---|
 | `N K`、`W:int64` | 整数を順に読む |
 | `A[N]`、`p: real[N]` | 整数列、実数列 |
+| `A[2^K]` | 整数を 2^K 個読む。先に整数 K を宣言し、0 以上 30 以下に制限する |
 | `items[N]: (w v)` | w, v の順で N 組。w を N 個、次に v を N 個読む場合は別々に `w[N]` と `v[N]` を宣言 |
 | `E[N-1]: (u v w)`、`tree(E.u, E.v)` | N−1 本の重み付きの辺。端点は 1 始まりで、木を成すことを検査 |
 | `S: strings[N]`、`1 <= len(S) <= 50` | 長さが個別に異なってよい N 個の文字列。文字集合は `S in "abc"` のように指定 |
@@ -91,7 +92,28 @@ sum(items.w) <= 1500
 | `@output vector[M] mod=998244353 line=space` | M 個の整数。`mod` を指定すると modint のベクトルも返せる。`line=space` を省くと各要素を改行 |
 | `@output vector[N+1]`、`@output vector[N-1]`、`@output vector[2]` | 要素数に整数の加減算や固定長を使う。出力型は `vector<long long>` |
 | `@output real abs=1e-9 rel=1e-9` | `long double` と許容誤差。確率過程の一手を与える場合は `@oracle step` を追加 |
+| `@output vector[N] real abs=1e-8 rel=1e-8` | `vector<long double>`。要素数と各成分の誤差を検査する。`line=space` も指定できる |
+| `@output string` | 空白を含まない空でない `string` を返す。文字列全体で比較する |
 | `@output string checker=common_subsequence` | 二つの文字列の共通部分列を検査し長さで比較 |
+
+### 要素ごとに確率を返す
+
+入力の先頭に段数 K があり、その後に 2^K 個の値が並ぶ場合は次のように書きます。
+
+```cpp
+/* n2dp
+K
+r[2^K]
+1 <= K <= 10
+1 <= r <= 100
+@small K <= 3
+@output vector[2^K] real abs=1e-8 rel=1e-8
+*/
+```
+
+`naive` で `Answer ans(x.r.size());` として、入力順に各要素が最後に残る確率を入れて返します。この例では、愚直解は最大 8 要素、提出コードは最大 1024 要素を扱います。個数 N がそのまま入力されるなら `r[N]` と `vector[N]` を使います。
+
+宣言は入出力の形式を指定します。実数ベクトルの導出では、二つの候補から一方を選ぶ操作を繰り返す問題に対応します。[分布の合成と検証範囲](algorithms.md#二つの分布を合成する)も参照してください。
 
 ### modint をそのまま返す
 

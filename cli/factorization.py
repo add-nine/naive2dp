@@ -5,9 +5,9 @@ from itertools import combinations, product
 from random import Random
 
 from history import matches_observations
+from identify import observations
 from indexed import Plan
 from residual import Control, Unobservable, Unsupported, discover
-from subset import observations
 
 
 @dataclass(frozen=True)

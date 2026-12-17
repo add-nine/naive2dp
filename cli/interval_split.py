@@ -7,6 +7,7 @@ from math import comb
 from random import Random
 
 from choices import columns
+from contract import cpp_char
 from identify import identify
 from indexed import Plan
 from state_summary import samples
@@ -145,6 +146,8 @@ class Split:
 
 
 def infer_split(schema, oracle, seed, log):
+    if schema.kind in ("int", "int64"):
+        return infer_erasures(schema, oracle, log)
     if schema.kind != "modular" or len(schema.lengths) != 1:
         return []
     mod = schema.output["modulus"]
@@ -329,3 +332,132 @@ def infer_pairs_split(schema, oracle, seed, log):
             yield schema.draw(rng, trial + 2)
 
     return identify(schema, oracle, models, contexts(), log)
+
+
+@dataclass(frozen=True)
+class Erasures:
+    field: str
+    rules: tuple
+
+    def describe(self):
+        return dict(topology="weighted reductions", **asdict(self))
+
+    def evaluate(self, x):
+        s = x[self.field]
+
+        @cache
+        def interval(l, r):
+            if l == r:
+                return 0, 0
+            best, full = 0, -1
+            for i in range(l + 1, r):
+                a, b = interval(l, i)
+                c, d = interval(i, r)
+                best = max(best, a + c)
+                if min(b, d) >= 0:
+                    full = max(full, b + d)
+            for word, w in self.rules:
+                if r - l < len(word) or s[l] != word[0] or s[r - 1] != word[-1]:
+                    continue
+                if len(word) == 2:
+                    v = interval(l + 1, r - 1)[1]
+                    if v >= 0:
+                        full = max(full, w + v)
+                else:
+                    for i in range(l + 1, r - 1):
+                        if s[i] == word[1]:
+                            a, b = interval(l + 1, i)[1], interval(i + 1, r - 1)[1]
+                            if min(a, b) >= 0:
+                                full = max(full, w + a + b)
+            return max(best, full), full
+
+        return interval(0, len(s))[0]
+
+    def plans(self, schema):
+        n = schema.fields[schema.fields[self.field]["length"]]["max"]
+        if n * max(v for _, v in self.rules) >= 2 ** (31 if schema.kind == "int" else 63):
+            return
+        cells = 2 * (n + 1) ** 2
+        yield Plan(
+            "interval-reduction",
+            "O(N³ × rules)",
+            (6 + len(self.rules)) * comb(n + 2, 3),
+            cells,
+            8 * cells + 128 * (n + 1),
+        )
+
+    def cpp(self, plan):
+        rules = ""
+
+        for word, v in self.rules:
+            rules += f"if(s[l]=={cpp_char(word[0])} && s[r-1]=={cpp_char(word[-1])}){{"
+            if len(word) == 2:
+                rules += f"join(full[l+1][r-1],0,{v}LL);"
+            else:
+                rules += f"""for(int i=l+1;i<r-1;++i)if(s[i]=={cpp_char(word[1])})
+                            join(full[l+1][i],full[i+1][r-1],{v}LL);"""
+            rules += "}"
+        return f"""Answer solve(const Input& x){{
+            const auto& s=x.{self.field};
+            int n=s.size();
+            // best は任意の削除、full は区間をすべて消す場合の最高点。
+            vector best(n+1,vector<long long>(n+1)),full=best;
+            for(int len=1;len<=n;++len)for(int l=0,r=len;r<=n;++l,++r){{
+                auto& all=full[l][r];
+                all=-1;
+                auto join=[&](long long a,long long b,long long gain){{
+                    if(a>=0 && b>=0)all=max(all,a+b+gain);
+                }};
+                for(int i=l+1;i<r;++i){{
+                    best[l][r]=max(best[l][r],best[l][i]+best[i][r]);
+                    join(full[l][i],full[i][r],0);
+                }}
+                // 間の部分がすべて消えたときだけ、離れた文字をまとめて消せる。
+                if(len>=2){{{rules}}}
+                best[l][r]=max(best[l][r],all);
+            }}
+            return best[0][n];
+        }}"""
+
+
+def infer_erasures(s, oracle, log):
+    from history import matches_observations
+
+    if s.kind not in ("int", "int64") or len(s.fields) != 2 or s.domain.constraints:
+        return []
+    for name, spec in s.fields.items():
+        if spec["type"] != "string":
+            continue
+        n = spec["length"]
+        lo, hi = s.small_bounds(n)
+        alphabet = spec["alphabet"]
+        if lo > 1 or not 6 <= hi <= 64 or not alphabet.isascii() or len(alphabet) > 5:
+            return []
+
+        def obj(w, n=n, name=name):
+            return {n: len(w), name: w}
+
+        rules = []
+        for length in range(1, 4):
+            for letters in product(alphabet, repeat=length):
+                w = "".join(letters)
+                value = oracle.ask(obj(w))
+                inherited = max([v for t, v in rules if t in w] + [0])
+                if value < inherited or length == 1 and value:
+                    return []
+                if value > inherited:
+                    rules.append((w, value))
+        if not rules or len(rules) > 12:
+            return []
+        model = Erasures(name, tuple(rules))
+        if not matches_observations(s, model, oracle):
+            return []
+        for a, _ in rules:
+            for b, _ in rules:
+                for i in range(len(a)):
+                    x = obj(a[:i] + b + a[i:])
+                    if model.evaluate(x) != oracle.ask(x):
+                        return []
+        log("interval-reduction", rules=len(rules))
+        return [model]
+    return []

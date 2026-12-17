@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 
 from contract import Failure
+from identify import observations
+from indexed import NoSchedule
 from project import oracle_header, oracle_value
 
 # Accept a deliberately small C++ fragment. Keep literal contents opaque, and
@@ -234,7 +236,6 @@ class Probe:
 
 
 def discover(schema, source, oracle, args, log, compile_unit):
-    from subset import observations
     from transducers import boolean_machine, counting_machine, row_machine
 
     try:
@@ -242,10 +243,9 @@ def discover(schema, source, oracle, args, log, compile_unit):
         algorithm = {"truth": boolean_machine, "count": counting_machine, "row": row_machine}[f.shape]
         probe = Probe(schema, oracle, compile_unit, f)
         model, plan = algorithm(schema, probe)
-        if plan.operations > args.max_operations or plan.peak_bytes > args.memory:
-            raise Failure("ProductionTooLarge", "continuation model exceeds production limits")
+        if not plan.fits(args):
+            raise NoSchedule("continuation model exceeds production limits")
         for x, y in observations(schema, oracle):
-            oracle.budget.remaining()
             check(schema.same(model.evaluate(x), y))
         log("continuations", shape=f.shape, requests=probe.requests, inputs=len(probe.seen))
         return model, plan, probe
@@ -272,14 +272,13 @@ def recursive_model(schema, candidate, oracle, args, compile_unit, log, report):
     from branching import Branching
     from contract import Schema
     from recurrence_graph import Observer
-    from subset import observations
 
     try:
         finite = isinstance(candidate, Branching)
         model = candidate.close(oracle.budget) if finite else candidate
         plan = model.plan(schema)
-        if plan.operations > args.max_operations or plan.peak_bytes > args.memory or plan.live_cells >= 2**31:
-            raise Failure("ProductionTooLarge", "recursion table exceeds production limits")
+        if not plan.fits(args) or plan.live_cells >= 2**31:
+            raise NoSchedule("recursion table exceeds production limits")
         reference = model if finite else Observer(model, oracle, compile_unit)
         training = schema
         if not finite and model.eq.active != model.eq.keys:

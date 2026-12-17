@@ -6,47 +6,39 @@ from math import gcd
 
 from history import matches_observations
 from indexed import Plan
-
-
-def eliminate(rows, width, mod):
-    """Retain equivalent equations using only invertible pivots, including for composite moduli."""
-    pivots = {}
-    for raw in rows:
-        row = [x % mod for x in raw]
-        for j, prior in pivots.items():
-            if scale := row[j]:
-                row = [(a - scale * b) % mod for a, b in zip(row, prior, strict=True)]
-        if not any(row):
-            continue
-        pivot = next((j for j in range(width) if gcd(row[j], mod) == 1), None)
-        if pivot is None:
-            return None
-        inverse = pow(row[pivot], -1, mod)
-        pivots[pivot] = [x * inverse % mod for x in row]
-    return pivots
+from linear_fit import back_substitute, modular_basis, solve_mod
 
 
 def sparse_laws(equations, mod, budget, max_terms=4):
     """Enumerate short supports. Each surviving support must have unique coefficients."""
+    if not equations or max_terms <= 0:
+        return
+    budget.remaining()
     width = len(equations[0]) - 1
-    full = eliminate(equations, width, mod)
-    if not full or not any(row[-1] for row in full.values()):
+    basis = modular_basis(equations, mod, augmented=True)
+    if not basis:
+        return
+    _, full = basis
+    if not any(row[-1] for row in full.values()):
+        return
+    # Every solution on a subset extends by zeros to a solution of the full
+    # system. With a unique solution there is only one possible support.
+    if len(full) == width:
+        law = tuple((j, c) for j, c in enumerate(back_substitute(full, mod)) if c)
+        if len(law) <= max_terms:
+            yield law
         return
     # Eliminate once in the full space before searching projections. This keeps
     # the cost of testing each support independent of the number of samples.
     reduced = tuple(full.values())
+    active = [j for j in range(width) if any(row[j] for row in reduced)]
     for count in range(1, min(max_terms, len(full)) + 1):
-        for attempt, cols in enumerate(combinations(range(width), count)):
+        for attempt, cols in enumerate(combinations(active, count)):
             if attempt % 128 == 0:
                 budget.remaining()
             selected = ([row[j] for j in cols] + [row[-1]] for row in reduced)
-            solved = eliminate(selected, count, mod)
-            if solved is None or len(solved) != count:
-                continue
-            coeff = [0] * count
-            for j, row in reversed(solved.items()):
-                coeff[j] = (row[-1] - sum(a * b for a, b in zip(row[:-1], coeff, strict=True))) % mod
-            if all(coeff):
+            coeff = solve_mod(selected, mod)
+            if coeff and all(coeff):
                 yield tuple(zip(cols, coeff, strict=True))
 
 

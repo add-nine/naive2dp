@@ -39,6 +39,7 @@ Answer solve(const Input& x) {
             }
         }
     }
+    @FOLD
     int n = x.@TEXT.size();
     vector<int> dp(n+1,n+1);
     dp[0] = 0;

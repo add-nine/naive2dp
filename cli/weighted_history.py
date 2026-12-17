@@ -2,10 +2,10 @@
 
 from dataclasses import asdict, dataclass
 from itertools import product
-from math import gcd
 
 from history import MaskOracle, challenges, matches_observations
 from indexed import Column, Plan, layouts
+from linear_fit import modular_basis
 from residual import Unobservable, Unsupported
 
 
@@ -15,23 +15,13 @@ def multiply(row, matrix, mod):
 
 def basis(table, modulus, *, limit=8):
     """Select an invertible minor. Over composite rings only use unit pivots."""
-    rows = []
-    echelon = {}
-    for i, raw in enumerate(table):
-        row = list(raw)
-        for j, v in echelon.items():
-            row = [(a - row[j] * b) % modulus for a, b in zip(row, v, strict=True)]
-        if not any(row):
-            continue
-        j = next((k for k, a in enumerate(row) if gcd(a, modulus) == 1), None)
-        if j is None or len(rows) >= limit:
-            raise Unsupported("no small invertible observational basis")
-        inv = pow(row[j], -1, modulus)
-        echelon[j] = [v * inv % modulus for v in row]
-        rows.append(i)
+    result = modular_basis(table, modulus, limit=limit)
+    if not result:
+        raise Unsupported("no small invertible observational basis")
+    rows, pivots = result
     if not rows:
         raise Unsupported("no nonzero observations")
-    return rows, list(echelon)
+    return rows, list(pivots)
 
 
 def inverse(matrix, mod):

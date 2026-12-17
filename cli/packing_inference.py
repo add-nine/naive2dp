@@ -12,6 +12,13 @@ from packing import Packing, linear
 
 def fit_items(schema, oracle, n, cap, cols, params, radix, mode):
     weight, gain, *extra = cols
+    quota = mode == "quota"
+    if quota and (
+        not params or schema.small_bounds(params[0])[0] > 1 or schema.small_bounds(params[0])[1] < 2
+    ):
+        return
+    if quota:
+        mode = "opening"
     label = extra[0] if mode in ("minimum", "opening") else None
     stock = extra[0] if mode == "stock" else None
     if mode == "minimum":
@@ -60,6 +67,8 @@ def fit_items(schema, oracle, n, cap, cols, params, radix, mode):
     observations = []
     repeated = []
     for env in envs:
+        if quota and not env[0]:
+            continue
         for v in sorted({l, l + 1, l + 2, min(h, l + 7), min(h, l + 17)}):
             first = ask(v, env)
             if first is None or first < 0:
@@ -78,7 +87,7 @@ def fit_items(schema, oracle, n, cap, cols, params, radix, mode):
     opening = ()
     if mode == "opening":
         opening = fit_integer(repeated, unique=True)
-        if not opening or not any(opening):
+        if not opening or (not quota and not any(opening)):
             return
     many = False
     drop = 0
@@ -97,7 +106,20 @@ def fit_items(schema, oracle, n, cap, cols, params, radix, mode):
         if many and not stock and large > 512:
             return
     return Packing(
-        n, cap, weight, gain, params, coeff, many, drop, stock, radix, label, opening, mode == "minimum"
+        n,
+        cap,
+        weight,
+        gain,
+        params,
+        coeff,
+        many,
+        drop,
+        stock,
+        radix,
+        label,
+        opening,
+        mode == "minimum",
+        params[0] if quota else "",
     )
 
 
@@ -124,6 +146,11 @@ def breakpoints(schema, m):
             obj = {m.length: len(rows), m.capacity: w, **params, **make_rows(cols, rows)}
             if schema.within_small(obj) and schema.domain.legal(obj):
                 yield obj
+                if m.quota:
+                    for c in (1, 2):
+                        alt = {**obj, m.quota: c}
+                        if schema.within_small(alt) and schema.domain.legal(alt):
+                            yield alt
 
     for item in range(low, min(low + 4, high) + 1):
         weight = m.radix**item if m.radix else item
@@ -170,7 +197,7 @@ def infer_packing(schema, oracle, seed, log):
         if schema.small_bounds(cap)[0] > 1 or schema.small_bounds(cap)[1] < 4:
             continue
         for order in permutations(cols):
-            for mode in ("plain",) if len(cols) == 2 else ("minimum", "opening", "stock"):
+            for mode in ("plain",) if len(cols) == 2 else ("minimum", "opening", "quota", "stock"):
                 if mode == "stock" and order[2].minimum < 1:
                     continue
                 for radix in (2, 3, 4) if not order[0].minimum and mode == "plain" else (0,):

@@ -28,7 +28,7 @@ Answer solve(const Input& x) {
     }
 
     // 左右の累積を使って、送り先の枝を取り除いた値を求める。
-    long long ans = 0;
+    @ANSWER
     vector<State> pref;
     for (int v : order) {
         const int d = g[v].size();

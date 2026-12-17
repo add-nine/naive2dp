@@ -5,8 +5,8 @@ from math import lcm, prod
 from random import Random
 
 from factorization import Readout, factorizations
+from identify import observations
 from indexed import Plan
-from subset import observations
 
 DIGITS = "0123456789ABCDEF"
 MAX_ENUMERATION = 50000

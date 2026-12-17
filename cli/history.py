@@ -6,6 +6,7 @@ from dataclasses import replace
 from itertools import product
 
 from controlled import ControlledScan
+from identify import observations
 from indexed import Algebra, layouts
 from residual import Unobservable, Unsupported, discover
 
@@ -269,8 +270,4 @@ def infer_histories(schema, oracle, samples, seed, log):
 
 
 def matches_observations(schema, model, oracle):
-    for text in sorted(oracle.observed.intersection(oracle.cache)):
-        oracle.budget.remaining()
-        if not schema.same(oracle.cache[text], model.evaluate(schema.parse(text))):
-            return False
-    return True
+    return all(schema.same(y, model.evaluate(x)) for x, y in observations(schema, oracle))

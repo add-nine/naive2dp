@@ -4,6 +4,8 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from itertools import product
 
+from contract import Failure
+
 
 class Algebra(StrEnum):
     REACH = "boolean"
@@ -46,6 +48,13 @@ class Column:
         return "x." + self.array + "[i]" + ("." + self.attr if self.attr else "")
 
 
+class NoSchedule(Failure):
+    """Only this candidate is infeasible. Other search paths can still run."""
+
+    def __init__(self, message):
+        super().__init__("ProductionTooLarge", message)
+
+
 @dataclass(frozen=True)
 class Plan:
     schedule: str
@@ -55,6 +64,9 @@ class Plan:
     peak_bytes: int
     storage: str = "int64"
     assumptions: tuple = ()
+
+    def fits(self, args):
+        return self.operations <= args.max_operations and self.peak_bytes <= args.memory
 
 
 @dataclass(frozen=True)
@@ -81,6 +93,17 @@ class Scan:
 
     def evaluate(self, obj):
         # Reference semantics: fresh destinations, explicit absence, no in-place update.
+        if not self.bound:
+            if obj[self.length] <= 16:
+                sums = {0}
+                for i in range(obj[self.length]):
+                    v = self.weight.value(obj, i)
+                    sums |= {x + v for x in sums}
+                return len(sums) - (self.readout == "positive")
+            bits = 1
+            for i in range(obj[self.length]):
+                bits |= bits << self.weight.value(obj, i)
+            return bits.bit_count() - (self.readout == "positive")
         limit = obj[self.bound]
         values = {(0, 1): 1 if self.algebra in (Algebra.COUNT, Algebra.REACH) else 0}
         for i in range(obj[self.length]):
@@ -118,7 +141,7 @@ class Scan:
 
     def plans(self, schema):
         n = schema.fields[self.length]["max"]
-        w = schema.fields[self.bound]["max"]
+        w = schema.fields[self.bound]["max"] if self.bound else n * self.weight.maximum
         if self.algebra == Algebra.COUNT and not self.modulus and n > (30 if schema.kind == "int" else 62):
             return
         score = self.reward.maximum if self.reward else max(self.costs)
@@ -141,11 +164,15 @@ class Scan:
         if (
             self.algebra == Algebra.REACH
             and self.move == Move.SHIFT
-            and self.readout == "point"
+            and (self.readout == "point" or not self.bound)
             and not self.vector
         ):
             words = (w + 64) // 64
-            yield Plan("bitset", "O(N ceil((W+1)/64))", n * words, words, words * 8, "uint64")
+            yield Plan(
+                "bitset", "O(N ceil((W+1)/64))", (n + (not self.bound)) * words, words, words * 8, "uint64"
+            )
+            if not self.bound:
+                return
         if (
             self.reward
             and self.readout == "prefix"
@@ -180,7 +207,8 @@ class Scan:
         return f"{name} = {name} < 0 ? {x} : {op}({name}, {x});"
 
     def cpp(self, plan):
-        n, w = "x." + self.length, "x." + self.bound
+        n = "x." + self.length
+        w = "x." + self.bound if self.bound else f"n * {self.weight.maximum}"
         weight = self.weight.cpp()
         reward = self.reward.cpp() if self.reward else f"{self.costs[1]}LL"
         if plan.schedule == "subset-halves":
@@ -193,6 +221,12 @@ class Scan:
             return Projected(layout, (axis,), Objective(self.algebra, self.reward)).cpp_halves(prefix=True)
         head = f"Answer solve(const Input& x) {{ const int n = {n}, limit = {w};\n"
         if plan.schedule == "bitset":
+            result = "return (bits[limit/64] >> (limit%64)) & 1;"
+            if not self.bound:
+                result = f"""
+                long long ans={-int(self.readout == "positive")};
+                for (auto word : bits) ans += popcount(word);
+                return ans;"""
             return (
                 head
                 + r"""
@@ -209,9 +243,9 @@ for(int i=0; i<n; ++i) {
         bits[k] |= added;
     }
 }
-return (bits[limit/64] >> (limit%64)) & 1;
-}
 """.replace("WEIGHT", weight)
+                + result
+                + "\n}\n"
             )
         if plan.schedule == "value":
             return (
@@ -311,6 +345,17 @@ def layouts(schema):
 def grammar(schema):
     if schema.kind not in ("int", "int64", "modular", "bool", "vector"):
         return
+    if len(schema.lengths) == 1 and schema.kind in ("int", "int64"):
+        from choices import columns
+
+        n = next(iter(schema.lengths))
+        cols = columns(schema)
+        if set(schema.fields) == {n, *(c.array for c in cols)}:
+            for col in cols:
+                # With no explicit cutoff the full sum bounds every reachable bit.
+                if col.minimum >= 0 and schema.fields[n]["max"] * col.maximum < 2**31 - 1:
+                    for read in ("support", "positive"):
+                        yield Scan(n, "", col, Algebra.REACH, read)
     for n, bound, cols in layouts(schema):
         many = schema.kind == "vector"
         reads = ["point"] if many else ["point", "prefix"]

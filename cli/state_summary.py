@@ -8,7 +8,6 @@ from choices import columns, make_rows, ref
 from identify import identify
 from indexed import Column, Plan
 from linear_fit import fit_integer
-from recurrence import eliminate
 
 
 def refine(names, observations):
@@ -30,18 +29,6 @@ def refine(names, observations):
             else:
                 return tuple(names[j] for j in axes), rejected
     return None, rejected
-
-
-def solve_mod(rows, mod):
-    """Only accept a uniquely determined homogeneous feature readout."""
-    width = len(rows[0]) - 1
-    pivots = eliminate(rows, width, mod)
-    if not pivots or len(pivots) != width:
-        return None
-    solution = [0] * width
-    for j, row in reversed(pivots.items()):
-        solution[j] = (row[-1] - sum(x * y for x, y in zip(row[:-1], solution, strict=True))) % mod
-    return tuple(solution)
 
 
 def samples(schema, seed, count=32):

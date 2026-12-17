@@ -5,8 +5,8 @@ from random import Random
 
 from history import matches_observations
 from indexed import Plan
+from linear_fit import solve_mod
 from recurrence import sparse_laws
-from state_summary import solve_mod
 
 
 def value(poly, x, p):

@@ -358,3 +358,130 @@ def transforms(schema, models):
             candidate = Preprocess(m, ops)
             if any(candidate.plans(schema)):
                 yield candidate
+
+
+@dataclass(frozen=True)
+class Crossing:
+    width: str
+    height: str
+    mod: int
+    start_side: bool
+    end: str
+    diagonal: bool
+    max_width: int
+
+    def describe(self):
+        return dict(topology="connectivity", **asdict(self))
+
+    def evaluate(self, x):
+        # Flood-fill whole boards, independently of the frontier partition.
+        w, h = x[self.width], x[self.height]
+        side = (1 << w) - 1
+        top = side if self.start_side else 1
+        bottom = {"side": side, "near": 1, "far": 1 << (w - 1)}[self.end] << ((h - 1) * w)
+        left = ((1 << (w * h)) - 1) // side
+        right = left << (w - 1)
+        ans = 0
+        for mask in range(1 << (w * h)):
+            reach = mask & top
+            while reach and not reach & bottom:
+                row = reach | ((reach & ~left) >> 1) | ((reach & ~right) << 1)
+                prev = row if self.diagonal else reach
+                more = mask & (row | (prev << w) | (prev >> w))
+                if more == reach:
+                    break
+                reach = more
+            ans += bool(reach & bottom)
+        return ans % self.mod
+
+    def plans(self, schema):
+        from math import comb
+
+        w, h = (schema.fields[k]["max"] for k in (self.width, self.height))
+        # A run is one component. Partition the runs and mark one block.
+        partitions = [1]
+        for i in range((w + 1) // 2):
+            partitions.append(sum(comb(i, j) * partitions[j] for j in range(i + 1)))
+        states = sum(
+            comb(w + 1, 2 * r) * sum(comb(r, i) * partitions[r - i] for i in range(1, r + 1))
+            for r in range(1, len(partitions))
+        )
+        yield Plan(
+            "connectivity-frontier",
+            "O(H × states × 2^W × W log states)",
+            h * (states + 1) * (1 << w) * (w + states.bit_length()),
+            states,
+            512 * states + 4096,
+        )
+
+    def cpp(self, plan):
+        init = "true" if self.start_side else "j==0"
+        terminal = {"near": "s[0]==0", "far": "s[w-1]==0", "side": "true"}[self.end]
+        radius = int(self.diagonal)
+        return f"""#include <atcoder/dsu>
+        Answer solve(const Input& x){{
+            int w=x.{self.width}, h=x.{self.height};
+            // -1 は空き、0 は出発点に到達可能、それ以外は各成分の左端で区別する。
+            using Row=array<int,{self.max_width}>;
+            map<Row,long long> dp;
+            Row empty;
+            empty.fill(-1);
+            dp[empty]=1;
+            for(int i=0;i<h;++i){{
+                map<Row,long long> next;
+                for(const auto& [s,count]:dp)for(int mask=1;mask<(1<<w);++mask){{
+                    atcoder::dsu g(2*w+1);
+                    for(int j=0;j<w;++j)if(mask>>j&1){{
+                        int v=w+j+1;
+                        if(i==0 && ({init}))g.merge(0,v);
+                        if(j && (mask>>(j-1)&1))g.merge(v,v-1);
+                        for(int t=max(0,j-{radius});t<=min(w-1,j+{radius});++t)
+                            if(s[t]>=0)g.merge(v,s[t]);
+                    }}
+                    // 前の行を忘れ、次の行から区別できる連結関係だけを残す。
+                    Row row=empty;
+                    int id[2*tuple_size_v<Row>+1]{{}};
+                    bool alive=false;
+                    for(int j=0;j<w;++j)if(mask>>j&1){{
+                        int u=g.leader(w+j+1);
+                        if(u==g.leader(0)){{row[j]=0;alive=true;}}
+                        else{{if(!id[u])id[u]=j+1; row[j]=id[u];}}
+                    }}
+                    if(alive){{auto& v=next[row];v=(v+count)%{self.mod};}}
+                }}
+                dp.swap(next);
+            }}
+            long long ans=0;
+            for(const auto& [s,count]:dp)if({terminal})ans=(ans+count)%{self.mod};
+            return ans;
+        }}"""
+
+
+def infer_crossing(s, oracle, log):
+    if (
+        s.kind != "modular"
+        or len(s.fields) != 2
+        or s.domain.constraints
+        or any(v["type"] != "int" or v["min"] < 1 for v in s.fields.values())
+    ):
+        return []
+    w, h = sorted(s.fields, key=lambda k: s.fields[k]["max"])
+    a, b = s.small_bounds(w)
+    c, d = s.small_bounds(h)
+    if s.fields[w]["max"] > 8 or b * d > 18 or b - a < 2 or d - c < 2 or s.fields[h]["max"] >= 2**31:
+        return []
+    models = [
+        Crossing(w, h, s.output["modulus"], side, end, diag, s.fields[w]["max"])
+        for side, end in ((False, "far"), (False, "near"), (False, "side"), (True, "side"))
+        for diag in (False, True)
+    ]
+    for i, j in ((a, c), (a + 1, c), (a, c + 1), (a + 1, c + 1)):
+        obj = {w: i, h: j}
+        y = oracle.ask(obj)
+        models = [m for m in models if m.evaluate(obj) == y]
+        if not models:
+            return []
+    if len(models) == 1 and matches_observations(s, models[0], oracle):
+        log("frontier", width=w)
+        return models
+    return []

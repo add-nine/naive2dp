@@ -30,6 +30,7 @@ class Packing:
     label: Column | None = None
     opening: tuple = ()
     minimum: bool = False
+    quota: str = ""
 
     def describe(self):
         return {"topology": "packing", "operator": "marginal-rewards", **asdict(self)}
@@ -61,6 +62,8 @@ class Packing:
                         y = min(h)
                     elif self.label:
                         used = history
+                        if self.quota and tag not in used and len(used) >= x[self.quota]:
+                            continue
                         key = (w + j * cost, used | {tag})
                         y = v + profit + (0 if tag in used else linear(self.opening, params))
                     else:
@@ -119,9 +122,15 @@ class Packing:
                     base + 8 * classes * (cap + 1),
                 )
             else:
-                ops = 9 * n * (cap + 1) + 3 * n * n.bit_length()
+                layers = min(n, schema.fields[self.quota]["max"]) if self.quota else 1
+                cells = (layers + 1 + bool(self.quota)) * (cap + 1)
+                ops = 9 * n * (cap + 1) * max(1, layers) + 3 * n * n.bit_length()
                 yield Plan(
-                    "packing-open", "O(N W + N log N)", ops, 2 * (cap + 1), base + 16 * (cap + 1) + 8 * n
+                    "packing-open",
+                    "O(N W G + N log N)" if self.quota else "O(N W + N log N)",
+                    ops,
+                    cells,
+                    base + 8 * cells + 32 * (n + 1),
                 )
             return
         if self.drop:
@@ -175,6 +184,8 @@ class Packing:
             "MAXW": str(self.weight.maximum),
         }
         if self.label:
+            substitutions["QUOTA"] = f"min<long long>(n,x.{self.quota})" if self.quota else "0"
+            substitutions["CHARGE"] = str(int(bool(self.quota)))
             substitutions["CLASS"] = self.label.cpp()
             substitutions["LOW"] = str(self.label.minimum) + "LL"
             substitutions["GROUPS"] = str(self.label.maximum - self.label.minimum + 1)
