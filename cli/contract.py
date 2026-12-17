@@ -294,6 +294,26 @@ class Schema:
         timeout = self.oracle.get("per_case_timeout_ms", 200)
         require(0 < timeout <= 2147483647, "invalid oracle timeout")
 
+    def integer_sequence(self, max_parameters=0, *, constraints=()):
+        """One integer per position, plus independent scalar inputs if allowed."""
+        if (
+            len(self.lengths) != 1
+            or self.shifted
+            or self.domain.cases
+            or len(self.fields) > 2 + max_parameters
+            or any(rule["kind"] not in constraints for rule in self.domain.constraints)
+        ):
+            return None
+        n = next(iter(self.lengths))
+        arrays = [k for k, f in self.fields.items() if f["type"] == "array"]
+        if len(arrays) != 1 or self.fields[arrays[0]]["element"]["type"] not in ("int", "int64"):
+            return None
+        key = arrays[0]
+        parameters = tuple(k for k in self.fields if k not in (n, key))
+        if any(self.fields[k]["type"] not in ("int", "int64") for k in parameters):
+            return None
+        return n, key, parameters
+
     def answer_size(self, obj=None):
         if self.kind != "vector":
             return 1

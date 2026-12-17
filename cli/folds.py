@@ -74,7 +74,8 @@ class SequenceFold:
             const int n=a.size();
         """
         if plan.schedule == "li-chao":
-            body = Path(__file__).with_name("quadratic.cpp.in").read_text()
+            body = Path(__file__).with_name("line_envelope.cpp.in").read_text()
+            body += Path(__file__).with_name("quadratic.cpp.in").read_text()
             return code + body.replace("SIGN", "1" if self.op == "min" else "-1").replace(
                 "FEE", "x." + self.fee if self.fee else "0"
             )

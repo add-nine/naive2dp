@@ -57,11 +57,19 @@ def step_source(schema, source, exact, *, manual=False):
     )
 
 
-def oracle_source(schema, source, *, manual=False):
+def oracle_source(schema, source, *, manual=False, worker=False):
     if schema.function == "step":
         return step_source(schema, source, True, manual=manual)
+    header = oracle_header(schema)
     main = solver_main(schema) if manual else MAIN
-    return oracle_header(schema) + source + "\n" + main.replace("solve(x)", oracle_call(schema))
+    if worker:
+        header += (HERE / "oracle_worker.hpp").read_text()
+        main = MAIN.replace(
+            "int main() {",
+            """int main(int argc, char** argv) {
+    if (argc == 3) n2dp_oracle::serve(atoi(argv[1]), atoi(argv[2]));""",
+        )
+    return header + source + "\n" + main.replace("solve(x)", oracle_call(schema))
 
 
 def scalar_adapter(schema, source, args):

@@ -3,6 +3,7 @@
 import random
 
 from aggregation import aggregations
+from block_cost import infer_block_cost
 from block_series import infer_blocks
 from chains import infer_chains
 from choices import columns, infer_choices
@@ -10,9 +11,14 @@ from components import infer_components
 from composition import compositions
 from constraints import infer_costs
 from contract import Failure
+from cost_language import infer_cost_language
+from cut_automata import infer_latent
+from cut_moments import infer_polynomial_cut
+from cuts import infer_cuts
 from dictionary import infer_dictionary
 from digit_product import infer_digits
 from distances import distances
+from dominance import infer_dominance
 from factorization import infer_parallel
 from folds import folds
 from frequencies import infer_frequencies
@@ -23,33 +29,64 @@ from history import infer_histories
 from indexed import grammar, layouts
 from interleave import infer_interleave
 from interval_split import infer_pairs_split, infer_split
+from label_inference import infer_labels
 from lifting import grids, infer_boundary, infer_local_edits, infer_pairs, transforms
+from link_scan import infer_chains as infer_links
 from local_fold import infer_local
+from marginals import infer_marginals
 from moments import infer_moments
 from neighborhood import neighborhoods
+from occurrence import infer_occurrences
 from overlap import infer_overlap
 from overlap import layout as overlap_layout
+from packing_inference import infer_packing
 from partitions import infer_partitions
 from products import products
-from ranked import extensions
+from ranked import extensions, infer_ranks
 from recurrence import infer_triangle
 from reductions import reductions
 from registers import infer_registers
-from renewal import infer_renewal
+from renewal import infer_renewal, infer_strides
 from reroot import infer_reroot, probe_contexts
+from resource_vectors import infer_resources
 from scalar_sequence import infer_sequence
 from scores import infer_scores, score_layout
 from segments import infer_segments
 from selection import infer_envelope
 from state_summary import infer_paths
 from structures import structural_models
+from subsequences import infer_subsequences
 from subset import observations
 from subset_search import infer_subsets
 from support import hypotheses, infer_support
 from support import probes as assignment_probes
+from tiles import infer_tiles
 from tree_factors import infer_factors
+from vector_series import infer_vector_series
 from walks import infer_walks
 from weighted_history import infer_weighted
+
+DISCOVERY = (
+    infer_cuts,
+    infer_latent,
+    infer_occurrences,
+    infer_links,
+    infer_polynomial_cut,
+    infer_subsequences,
+    infer_ranks,
+    infer_strides,
+    infer_vector_series,
+    infer_tiles,
+    infer_labels,
+    infer_block_cost,
+    infer_marginals,
+    infer_resources,
+    infer_packing,
+)
+
+# Try cheaper one-dimensional scans before higher-dimensional range queries
+# or general cost masks.
+DEFERRED_DISCOVERY = (infer_dominance, infer_cost_language)
 
 
 def training(schema, rng, hints):
@@ -92,6 +129,12 @@ def training(schema, rng, hints):
 
 
 def search(schema, oracle, args, log, extra):
+    # Each synthesis step can admit several execution plans. A family without
+    # a feasible implementation must not preempt cheaper unrelated models.
+    for infer in DISCOVERY:
+        candidates = infer(schema, oracle, args.seed, log)
+        if candidates and (result := choose(schema, candidates, args, log, set(), optional=True)):
+            return result
     probe_contexts(schema, oracle)
     # Probe differences before the more expensive subset and control searches.
     for infer in (infer_components, infer_differences):
@@ -114,6 +157,10 @@ def search(schema, oracle, args, log, extra):
     found = search_base(schema, oracle, args, log, extra)
     if found:
         return found
+    for infer in DEFERRED_DISCOVERY:
+        candidates = infer(schema, oracle, args.seed, log)
+        if candidates and (result := choose(schema, candidates, args, log, set(), optional=True)):
+            return result
     if learned := infer_local(schema, oracle, log):
         return choose(schema, learned, args, log, set())
     if schema.shifted:
@@ -269,13 +316,16 @@ def search_base(schema, oracle, args, log, extra):
     return choose(schema, candidates, args, log, seen)
 
 
-def choose(schema, candidates, args, log, seen):
+def choose(schema, candidates, args, log, seen, *, optional=False):
     feasible = []
     for model in candidates:
         for plan in model.plans(schema):
             if plan.peak_bytes <= args.memory and plan.operations <= args.max_operations:
                 feasible.append((model, plan))
     if not feasible:
+        if optional:
+            log("infeasible", candidates=len(candidates))
+            return None
         raise Failure(
             "ProductionTooLarge",
             "no consistent schedule within operation, numeric and memory bounds",

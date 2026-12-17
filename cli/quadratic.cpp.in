@@ -1,30 +1,4 @@
 // 二乗差を展開し、各出発点の寄与を一次関数として保持する。
-using Wide = __int128_t;
-struct Line {
-    Wide m, b;
-    Wide eval(Wide x) const {return m*x+b;}
-};
-vector<long long> keys(a.begin(),a.end());
-sort(keys.begin(),keys.end());
-keys.erase(unique(keys.begin(),keys.end()),keys.end());
-int d=keys.size();
-vector<Line> tree(4*d,{0,Wide(1)<<120});
-auto add=[&](auto& self,int p,int l,int r,Line f)->void{
-    int mid=(l+r)/2;
-    bool left=f.eval(keys[l])<tree[p].eval(keys[l]);
-    bool center=f.eval(keys[mid])<tree[p].eval(keys[mid]);
-    if(center)swap(tree[p],f);
-    if(r-l==1)return;
-    if(left!=center)self(self,2*p,l,mid,f);
-    else self(self,2*p+1,mid,r,f);
-};
-auto query=[&](auto& self,int p,int l,int r,long long v)->Wide{
-    Wide best=tree[p].eval(v);
-    if(r-l==1)return best;
-    int mid=(l+r)/2;
-    if(v<keys[mid])return min(best,self(self,2*p,l,mid,v));
-    return min(best,self(self,2*p+1,mid,r,v));
-};
 constexpr int sign=SIGN;
 Wide value=0;
 for(int i=0;i<n;++i){

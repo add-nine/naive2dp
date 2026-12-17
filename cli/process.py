@@ -1,4 +1,4 @@
-"""Local build and isolated one-shot execution. No user code in the CLI process."""
+"""Local build and isolated execution. No user code in the CLI process."""
 
 import ctypes
 import hashlib
@@ -7,13 +7,15 @@ import math
 import os
 import platform
 import resource
+import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from checker import check_bellman
@@ -171,7 +173,7 @@ def formatted(source):
 
 def linux_offline():
     # Deny socket creation and connect in the worker and its descendants.
-    # The worker inherits regular files only.
+    # The worker inherits files and local pipes only.
     libc = ctypes.CDLL(None, use_errno=True)
     calls = {"x86_64": (41, 42, 53), "aarch64": (198, 203, 199)}
     numbers = calls.get(platform.machine())
@@ -198,12 +200,9 @@ def linux_offline():
         raise RuntimeError("could not install network filter")
 
 
-def execute(command, data, timeout, memory, role, output_limit=1 << 20, env=None):
-    if timeout <= 0:
-        raise Failure("BudgetExceeded", "time budget exhausted")
+@contextmanager
+def isolated(command, inp, out, err, timeout, memory, output_limit, *, env=None, pass_fds=()):
     if sys.platform == "darwin":
-        proc = ctypes.CDLL("/usr/lib/libproc.dylib")
-        info = ctypes.create_string_buffer(256)
         command = ["sandbox-exec", "-p", "(version 1) (allow default) (deny network*)", *command]
     elif sys.platform != "linux":
         raise Failure("UnsupportedPlatform", "isolated execution requires macOS or Linux")
@@ -224,60 +223,141 @@ def execute(command, data, timeout, memory, role, output_limit=1 << 20, env=None
         if sys.platform == "linux":
             linux_offline()
 
+    # The driver is single-threaded. Apply rlimits before any user code executes.
+    p = subprocess.Popen(
+        command,
+        stdin=inp,
+        stdout=out,
+        stderr=err,
+        start_new_session=True,
+        env=env,
+        pass_fds=pass_fds,
+        preexec_fn=limits,  # noqa: PLW1509
+    )
+    try:
+        yield p
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+
+class Watch:
+    def __init__(self, memory, role):
+        self.memory = memory
+        self.role = role
+        if sys.platform == "darwin":
+            self.proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            self.info = ctypes.create_string_buffer(256)
+
+    def check(self, pid, deadline, timeout):
+        if sys.platform == "darwin" and self.proc.proc_pidinfo(pid, 4, 0, self.info, len(self.info)) >= 16:
+            if int.from_bytes(self.info[8:16], "little") > self.memory:
+                raise Failure(self.role + "MemoryLimit", f"resident size exceeded {self.memory} bytes")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise Failure(self.role + "Timeout", f"{self.role} exceeded {timeout:.3g}s")
+        return min(left, 0.005)
+
+
+def read_result(out, err, code, output_limit, role):
+    if out.tell() >= output_limit or err.tell() >= output_limit:
+        raise Failure(role + "OutputLimit", f"output reached {output_limit} bytes")
+    err.seek(0)
+    message = err.read().decode(errors="replace")
+    if code:
+        for kind in (
+            "UnsupportedCycle",
+            "NonTerminating",
+            "NegativeCost",
+            "NegativeWeight",
+            "EmptyDistribution",
+            "OracleTimeout",
+        ):
+            if kind in message:
+                raise Failure(kind, f"{role} reported {kind}")
+        if role == "Derivation" and code == 1 and message.startswith("NotFound "):
+            raise Failure("GrammarExhausted", message[-1000:])
+        raise Failure(role + "Error", f"exit {code} {message[-1000:]}")
+    out.seek(0)
+    return out.read().decode(), message
+
+
+def execute(command, data, timeout, memory, role, output_limit=1 << 20, env=None):
+    if timeout <= 0:
+        raise Failure("BudgetExceeded", "time budget exhausted")
+    watch = Watch(memory, role)
     with tempfile.TemporaryFile() as inp, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         inp.write(data.encode())
         inp.seek(0)
-        start = time.monotonic()
-        # The driver is single-threaded. Apply rlimits before any user code executes.
-        p = subprocess.Popen(
-            command,
-            stdin=inp,
-            stdout=out,
-            stderr=err,
-            start_new_session=True,
-            env=env,
-            preexec_fn=limits,  # noqa: PLW1509
-        )
-        try:
+        deadline = time.monotonic() + timeout
+        with isolated(command, inp, out, err, timeout, memory, output_limit, env=env) as p:
             while p.poll() is None:
-                if sys.platform == "darwin" and proc.proc_pidinfo(p.pid, 4, 0, info, len(info)) >= 16:
-                    if int.from_bytes(info[8:16], "little") > memory:
-                        raise Failure(role + "MemoryLimit", f"resident size exceeded {memory} bytes")
-                left = timeout - (time.monotonic() - start)
-                if left <= 0:
-                    raise subprocess.TimeoutExpired(command, timeout)
                 try:
-                    p.wait(timeout=min(left, 0.005))
+                    p.wait(timeout=watch.check(p.pid, deadline, timeout))
                 except subprocess.TimeoutExpired:
                     pass
-        except subprocess.TimeoutExpired:
-            raise Failure(role + "Timeout", f"{role} exceeded {timeout:.3g}s") from None
-        finally:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            p.wait()
-        if out.tell() >= output_limit or err.tell() >= output_limit:
-            raise Failure(role + "OutputLimit", f"output reached {output_limit} bytes")
-        err.seek(0)
-        message = err.read().decode(errors="replace")
-        if p.returncode:
-            for kind in (
-                "UnsupportedCycle",
-                "NonTerminating",
-                "NegativeCost",
-                "NegativeWeight",
-                "EmptyDistribution",
-                "OracleTimeout",
-            ):
-                if kind in message:
-                    raise Failure(kind, f"{role} reported {kind}")
-            if role == "Derivation" and p.returncode == 1 and message.startswith("NotFound "):
-                raise Failure("GrammarExhausted", message[-1000:])
-            raise Failure(role + "Error", f"exit {p.returncode} {message[-1000:]}")
-        out.seek(0)
-        return out.read().decode(), message
+        return read_result(out, err, p.returncode, output_limit, role)
+
+
+class OracleWorker:
+    """Fork a fresh child per query without reloading the sandbox and executable."""
+
+    def __init__(self, stack, binary, memory, seconds, output_limit):
+        self.limit = output_limit
+        self.watch = Watch(memory, "Oracle")
+        self.inp, self.out, self.err = [
+            stack.enter_context(tempfile.TemporaryFile(buffering=0))  # noqa: SIM115
+            for _ in range(3)
+        ]
+        # Control messages are a single byte and two fixed-width integers.
+        # Bulk I/O uses regular files, so a large query cannot block on a pipe.
+        with ExitStack() as child:
+            request, self.send = os.pipe()
+            child.callback(os.close, request)
+            stack.callback(os.close, self.send)
+            self.reply, response = os.pipe()
+            stack.callback(os.close, self.reply)
+            child.callback(os.close, response)
+            self.server = stack.enter_context(
+                isolated(
+                    [binary, str(request), str(response)],
+                    self.inp,
+                    self.out,
+                    self.err,
+                    seconds,
+                    memory,
+                    output_limit,
+                    pass_fds=(request, response),
+                )
+            )
+
+    def run(self, data, timeout):
+        deadline = time.monotonic() + timeout
+        for file in self.inp, self.out, self.err:
+            file.seek(0)
+            file.truncate()
+        self.inp.write(data.encode())
+        self.inp.seek(0)
+
+        def receive(pid):
+            while True:
+                interval = self.watch.check(pid, deadline, timeout)
+                if select.select([self.reply], [], [], interval)[0]:
+                    buf = os.read(self.reply, 4)
+                    if len(buf) != 4:
+                        raise Failure("OracleError", "oracle worker stopped")
+                    return struct.unpack("=i", buf)[0]
+
+        try:
+            os.write(self.send, b"x")
+        except BrokenPipeError as e:
+            raise Failure("OracleError", "oracle worker stopped") from e
+        pid = receive(self.server.pid)
+        status = receive(pid)
+        return read_result(self.out, self.err, status, self.limit, "Oracle")
 
 
 class Budget:
@@ -301,10 +381,15 @@ class Budget:
             raise Failure("BudgetExceeded", "synthesis and verification timed out")
         return remaining
 
-    def execute(self, command, data, limit, memory, role, output_limit=1 << 20):
+    def execute(self, command, data, limit, memory, role, output_limit=1 << 20, *, worker=None):
         remaining = self.remaining()
         try:
-            result = execute(command, data, min(limit, remaining), memory, role, output_limit)
+            timeout = min(limit, remaining)
+            result = (
+                worker.run(data, timeout)
+                if worker
+                else execute(command, data, timeout, memory, role, output_limit)
+            )
         except Failure as error:
             if error.kind == role + "Timeout" and remaining <= limit:
                 raise Failure("BudgetExceeded", "synthesis and verification timed out") from error
@@ -314,7 +399,7 @@ class Budget:
 
 
 class Oracle:
-    def __init__(self, schema, binary, identity, budget, timeout, memory):
+    def __init__(self, schema, binary, identity, budget, timeout, memory, *, worker=False):
         self.schema = schema
         self.binary = binary
         self.budget = budget
@@ -334,6 +419,33 @@ class Oracle:
         self.observed = set()
         self.certificates = {}
         self.last = None
+        self._enabled = worker
+        self._stack = self._worker = None
+        self.forks = 0
+
+    @contextmanager
+    def batch(self):
+        if not self._enabled:
+            yield
+            return
+        with ExitStack() as stack:
+            self._stack = stack
+            try:
+                yield
+            finally:
+                self._stack = self._worker = None
+
+    def _runner(self, output_limit):
+        if self._stack is None:
+            return None
+        if not self._worker:
+            self._worker = OracleWorker(
+                self._stack, self.binary, self.memory, self.budget.remaining(), output_limit
+            )
+        if output_limit != self._worker.limit:
+            return None
+        self.forks += 1
+        return self._worker
 
     @contextmanager
     def window(self, schema):
@@ -362,13 +474,15 @@ class Oracle:
             self.hits += 1
             return self.cache[text]
         self.calls += 1
+        output_limit = self.schema.output_limit(obj, self.memory)
         result, diagnostic = self.budget.execute(
             [self.binary],
             text,
             self.timeout,
             self.memory,
             "Oracle",
-            self.schema.output_limit(obj, self.memory),
+            output_limit,
+            worker=self._runner(output_limit),
         )
         answer = self.schema.answer(result, obj)
         if self.schema.function == "step":

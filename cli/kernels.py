@@ -79,6 +79,29 @@ class Kernel:
         return values.get(k, 0)
 
 
+def possible_kernel(schema, oracle, n, k, a, modulus):
+    """Rule out every supported generating function before compiling the adapter."""
+    lo, hi = schema.small_bounds(n)
+    start, end = schema.small_bounds(k)
+    lower, upper = schema.small_bounds(a + "[$i]")
+    size = min(hi, max(2, lo))
+    candidates = [
+        Kernel(a, k, n, modulus, name, "")
+        for name in ("Shift", "OnePlusShift", "Geometric", "WeightedChoice")
+    ]
+    # Repeated small weights let multiple choices land on the same coefficient.
+    for x in dict.fromkeys((min(upper, max(1, lower)), lower)):
+        for t in dict.fromkeys((min(end, max(start, 2)), start)):
+            obj = {n: size, k: t, a: [x] * size}
+            if not schema.within_small(obj) or not schema.domain.legal(obj):
+                continue
+            y = oracle.ask(obj)
+            candidates = [m for m in candidates if m.evaluate(obj) == y]
+            if not candidates:
+                return False
+    return True
+
+
 def indexed_portfolio(schema, source, args, oracle, compile_unit, log, report):
     if schema.domain.structural or schema.domain.cases or schema.kind != "modular" or len(schema.fields) != 3:
         return []
@@ -114,6 +137,9 @@ def indexed_portfolio(schema, source, args, oracle, compile_unit, log, report):
                 return []
             rows.append(f"{{{max(weight, minimum)}LL,{max(index, start)}}}")
         limits = "p.oracle_limits={" + ",".join(rows) + "};"
+    if not possible_kernel(schema, oracle, n, k, a, modulus):
+        log("indexed", kernel="none", reason="coefficient mismatch")
+        return []
     adapter = (
         oracle_header(schema)
         + source

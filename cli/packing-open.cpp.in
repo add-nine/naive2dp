@@ -1,0 +1,19 @@
+vector<int> order(n);
+iota(order.begin(),order.end(),0);
+auto group=[&](int i){return CLASS;};
+sort(order.begin(),order.end(),[&](int i,int j){return group(i)<group(j);});
+const long long bonus=BONUS;
+vector<long long> dp(capacity+1),active(capacity+1);
+for(int l=0,r;l<n;l=r){
+    // 同じ種類から一つ以上選んだ場合と、まだ選んでいない場合を分ける。
+    fill(active.begin(),active.end(),-1);
+    for(r=l;r<n&&group(order[l])==group(order[r]);++r){
+        int i=order[r];
+        long long w=COIN,value=REWARD;
+        for(long long j=capacity;j>=w;--j){
+            active[j]=max(active[j],max(dp[j-w]+bonus,active[j-w])+value);
+        }
+    }
+    for(int j=0;j<=capacity;++j)dp[j]=max(dp[j],active[j]);
+}
+return dp.back();

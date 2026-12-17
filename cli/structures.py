@@ -6,6 +6,7 @@ from functools import lru_cache
 from math import comb
 
 from indexed import Plan
+from tiles import Move, PrefixTiles
 
 
 @dataclass(frozen=True)
@@ -113,45 +114,33 @@ Answer solve(const Input& x) {
 
 
 @dataclass(frozen=True)
-class Alignment:
+class CommonWitness:
     first: str
     second: str
-    edit: bool
-    witness: bool = False
 
     def describe(self):
-        return {
-            "topology": "alignment",
-            "operator": "edit" if self.edit else "common-subsequence",
-            **asdict(self),
-        }
+        return {"topology": "alignment", "operator": "common-subsequence", "witness": True, **asdict(self)}
 
     def plans(self, schema):
         n, m = [schema.fields[schema.fields[k]["length"]]["max"] for k in (self.first, self.second)]
-        if self.witness:
-            cells = (n + 1) * (m + 1)
-            yield Plan("backtrack", "O(N M)", cells, cells, 4 * cells + min(n, m), "int")
-            return
-        yield Plan("rolling-rows", "O(N M)", (n + 1) * (m + 1), 2 * (m + 1), 8 * (m + 1), "int")
+        cells = (n + 1) * (m + 1)
+        yield Plan("backtrack", "O(N M)", cells, cells, 4 * cells + min(n, m), "int")
 
     def evaluate(self, obj):
         a, b = obj[self.first], obj[self.second]
 
         @lru_cache(None)
         def f(i, j):
-            if i == 0 or j == 0:
-                return i + j if self.edit else 0
+            if not i or not j:
+                return 0
             if a[i - 1] == b[j - 1]:
-                return f(i - 1, j - 1) + int(not self.edit)
-            if self.edit:
-                return 1 + min(f(i - 1, j), f(i, j - 1), f(i - 1, j - 1))
+                return 1 + f(i - 1, j - 1)
             return max(f(i - 1, j), f(i, j - 1))
 
         return f(len(a), len(b))
 
     def cpp(self, plan):
-        if self.witness:
-            return """
+        return """
 Answer solve(const Input& x){
     // 接頭辞の最適値を求め、一致した文字を末尾から復元する。
     const auto& a=x.FIRST;
@@ -174,39 +163,20 @@ Answer solve(const Input& x){
     return result;
 }
 """.replace("FIRST", self.first).replace("SECOND", self.second)
-        return (
-            """
-Answer solve(const Input& x) {
-    // 2 列の接頭辞の組を、前の行と現在の行だけで評価する。
-    const auto& a=x.FIRST;
-    const auto& b=x.SECOND;
-    constexpr bool edit=EDIT;
-    vector<int> prev(b.size()+1),cur(prev);
-    if(edit)iota(prev.begin(),prev.end(),0);
-    for(char c:a){
-        cur[0]=prev[0]+edit;
-        for(size_t j=1;j<=b.size();++j){
-            if(c==b[j-1])cur[j]=prev[j-1]+!edit;
-            else if(edit)cur[j]=min({prev[j],cur[j-1],prev[j-1]})+1;
-            else cur[j]=max(prev[j],cur[j-1]);
-        }
-        swap(prev,cur);
-    }
-    return prev.back();
-}
-""".replace("FIRST", self.first)
-            .replace("SECOND", self.second)
-            .replace("EDIT", str(int(self.edit)))
-        )
 
 
 def structural_models(schema):
     strings = [k for k, spec in schema.fields.items() if spec["type"] == "string"]
     if schema.witness:
-        yield Alignment(*strings, False, True)
+        yield CommonWitness(*strings)
     if len(strings) == 2 and schema.kind in ("int", "int64"):
-        for edit in (False, True):
-            yield Alignment(*strings, edit)
+        # Retain the two original string hypotheses for layouts where
+        # independent length probes are impossible, e.g. one shared axis.
+        for sign, gap in ((-1, 0), (1, 1)):
+            moves = (Move(1, 0, (), gap), Move(0, 1, (), gap), Move(1, 1, (0, 0), gap - 1))
+            if gap:
+                moves += (Move(1, 1, (0, 1), 1),)
+            yield PrefixTiles(*strings, "", sign, 0, moves)
     if schema.kind == "real":
         for key, spec in schema.fields.items():
             if spec["type"] != "array":

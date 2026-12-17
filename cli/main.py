@@ -107,6 +107,9 @@ def arguments():
         default=512 << 20,
     )
     p.add_argument("--oracle-limit", type=duration)
+    p.add_argument(
+        "--fresh-oracle", action="store_true", help="問い合わせごとに愚直解の実行ファイルを起動する"
+    )
     p.add_argument("--solver-limit", type=duration, default=3.0)
     p.add_argument("--max-operations", type=int, default=500_000_000)
     p.add_argument("--seed", type=int, help="乱数の seed（derive は 12345、stress は 76543）")
@@ -537,7 +540,8 @@ class Session:
                 args.samples or (Path("samples") if Path("samples").is_dir() else None),
             )
         )
-        binary = self.compile(oracle_source(schema, source), "oracle")
+        use_worker = args.command == "derive" and not args.fresh_oracle and schema.function == "naive"
+        binary = self.compile(oracle_source(schema, source, worker=use_worker), "oracle")
         args.hints = source_hints(schema) if args.analyze and schema.function != "step" else {}
         if getattr(args, "recursion", None):
             args.hints.setdefault("flow", {})["recursive_calls"] = True
@@ -546,9 +550,12 @@ class Session:
             self.log("source", **args.hints)
         binary_hash = digest(binary.read_bytes())
         cache_id = digest(self.identity + binary_hash)
-        self.oracle = Oracle(schema, binary, cache_id, self.budget, args.oracle_limit, args.memory)
+        self.oracle = Oracle(
+            schema, binary, cache_id, self.budget, args.oracle_limit, args.memory, worker=use_worker
+        )
         if meta["kind"] != "yaml" and not args.no_profile and args.command != "replay":
-            self.report["profile"] = profile(schema, self.oracle, args, meta, binary_hash)
+            with self.oracle.batch():
+                self.report["profile"] = profile(schema, self.oracle, args, meta, binary_hash)
             # Timing probes populate the cache. Only explicit queries count as
             # observations for inferring a rule.
             self.profiled = self.oracle.observed
@@ -713,9 +720,18 @@ class Session:
         rejected = set()
         while True:
             self.budget.remaining()
-            cpp, model, seen = synthesize(
-                schema, source, self.oracle, args, self.log, self.compile, self.report
-            )
+            start = time.monotonic()
+            before = self.oracle.calls
+            try:
+                with self.oracle.batch():
+                    cpp, model, seen = synthesize(
+                        schema, source, self.oracle, args, self.log, self.compile, self.report
+                    )
+            finally:
+                elapsed = time.monotonic() - start
+                queries = self.oracle.calls - before
+                self.report["search_seconds"] = self.report.get("search_seconds", 0) + elapsed
+                self.report["search_queries"] = self.report.get("search_queries", 0) + queries
             seen.update(schema.encode(x) for x, _ in tests)
             seen.update(self.oracle.observed)
             if digest(cpp) in rejected:
@@ -731,7 +747,10 @@ class Session:
             atomic(self.artifact, "// UNVERIFIED CANDIDATE\n" + code)
             self.binary = self.compile(code, "submission")
             try:
-                self.verify(model, seen, tests)
+                # Start a separate oracle for validation. Run the unmodified
+                # submission independently on every input.
+                with self.oracle.batch():
+                    self.verify(model, seen, tests)
                 return code
             except Failure as error:
                 if error.kind != "VerificationFailed" or model is None:
@@ -780,7 +799,9 @@ class Session:
                 obj = self.current if self.current is not None else self.schema.parse(self.oracle.last)
                 self.counterexample(obj, None, None, error.kind)
         if self.oracle:
-            self.report.update(queries=self.oracle.calls, cache_hits=self.oracle.hits)
+            self.report.update(
+                queries=self.oracle.calls, cache_hits=self.oracle.hits, worker_queries=self.oracle.forks
+            )
         self.report["seconds"] = time.monotonic() - self.start
         self.report["synthesis_verification_seconds"] = self.budget.spent
         save(

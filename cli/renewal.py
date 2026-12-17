@@ -1,9 +1,13 @@
 """Recover a convolution kernel from prefix counts and synthesize interval sums."""
 
 from dataclasses import asdict, dataclass
+from itertools import pairwise
+from math import gcd, isqrt
+from random import Random
 
 from history import matches_observations
 from indexed import Plan
+from linear_fit import fit_integer, linear_cpp
 from recurrence import sparse_laws, weighted_sum
 
 
@@ -188,3 +192,149 @@ def infer_renewal(schema, oracle, log):
                 log("deconvolution", observations=len(equations), weights=weights)
                 return [model]
     return []
+
+
+@dataclass(frozen=True)
+class Strides:
+    key: str
+    mod: int
+    initial: int
+    weight: int
+    step: tuple
+    reverse: bool
+
+    def describe(self):
+        return {"topology": "renewal", "operator": "arithmetic-support", **asdict(self)}
+
+    def evaluate(self, x):
+        dp = []
+        for v in x[self.key] if self.reverse else reversed(x[self.key]):
+            d = self.step[0] + self.step[1] * v
+            total = sum(dp[j] for j in range(len(dp) - d, -1, -d))
+            dp.append((self.initial + self.weight * total) % self.mod)
+        return dp[-1]
+
+    def plans(self, schema):
+        f = schema.fields[self.key]
+        n = schema.fields[f["length"]]["max"]
+        a, b = self.step
+        lo, hi = sorted(a + b * f["element"][end] for end in ("min", "max"))
+        if lo < 1 or hi + abs(a) >= 2**62 or n >= 2**30:
+            return
+        # For stride d, pay min(N, total length of all its queries).
+        # Split at sqrt(N) only for this bound, not for the implementation.
+        direct = n * ((n - 1) // lo + 4)
+        yield Plan(
+            "stride-direct", "O(N + total jumps)", direct, n, schema.input_bytes() + 4 * n + 65536, "modint"
+        )
+        root = isqrt(n)
+        ops = n * (root + n // (root + 1) + 12)
+        yield Plan(
+            "stride-buckets",
+            "O(N sqrt(N))",
+            ops,
+            6 * n,
+            schema.input_bytes() + 64 * n + 65536,
+            "modint",
+            ("a cached stride d occurs more than d times",),
+        )
+
+    def cpp(self, plan):
+        step = linear_cpp(self.step, ("1", "v"))
+        cache = plan.schedule == "stride-buckets"
+        init = (
+            """
+            // 各歩幅について全ての移動先を直接たどる回数を求める。
+            vector<long long> work(n+1);
+            for(int i=0;i<n;++i)work[step(i)]+=(n-1-i)/step(i);
+            vector<vector<Mint>> bucket(n+1);
+            vector<int> active;
+            // 表を更新する方が安い歩幅だけ、位置の余り別に集計する。
+            for(int d=1;d<n;++d)if(work[d]>n){
+                bucket[d].resize(d);
+                active.push_back(d);
+            }
+        """
+            if cache
+            else ""
+        )
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            const int n=x.{self.key}.size();
+            auto step=[&](int i){{
+                long long v=x.{self.key}[{"n-1-i" if self.reverse else "i"}];
+                return int(min<long long>(n,{step}));
+            }};
+            {init}
+            vector<Mint> dp(n);
+            // 移動先の値が確定した順に、歩幅の倍数だけ離れた位置を足す。
+            for(int i=n-1;i>=0;--i){{
+                int d=step(i);
+                Mint sum=0;
+                {"if(!bucket[d].empty())sum=bucket[d][i%d];else" if cache else ""}
+                for(int j=i+d;j<n;j+=d)sum+=dp[j];
+                dp[i]={self.initial}+sum{"*" + str(self.weight) if self.weight != 1 else ""};
+                {"for(int s:active)bucket[s][i%s]+=dp[i];" if cache else ""}
+            }}
+            return dp[0].val();
+        }}"""
+
+
+def infer_strides(schema, oracle, seed, log):
+    shape = schema.integer_sequence()
+    if not shape or schema.kind != "modular":
+        return []
+    n, key, _ = shape
+    low, high = schema.small_bounds(n)
+    lo, hi = schema.small_bounds(key + "[$i]")
+    if low != 1 or high < 7 or hi - lo < 3 or schema.fields[n]["min"] != 1:
+        return []
+    mod = schema.output["modulus"]
+
+    def ask(word):
+        return oracle.ask({n: len(word), key: word})
+
+    base = ask([lo])
+    if gcd(base, mod) != 1 or ask([hi]) != base:
+        return []
+    inv = pow(base, -1, mod)
+    width = min(high, 10)
+    rows = []
+    weight = None
+    for v in range(lo, min(lo + 6, hi + 1)):
+        terms = [ask([v] * k) * inv % mod for k in range(1, width + 1)]
+        if terms[0] != 1:
+            return []
+        # Stopping at any position contributes the same constant at each
+        # length. First differences turn that source into a unit impulse.
+        impulse = [1, *((v - u) % mod for u, v in pairwise(terms))]
+        kernel = deconvolve(impulse, mod)
+        hits = [i for i, w in enumerate(kernel) if w]
+        if not hits:
+            continue
+        d = hits[0]
+        if weight is None:
+            weight = kernel[d]
+        if hits != list(range(d, width, d)) or any(kernel[j] != weight for j in hits):
+            return []
+        rows.append(((1, v), d))
+    if len(rows) < 3 or min(d for _, d in rows) * 2 >= width:
+        return []
+    step = fit_integer(rows, unique=True)
+    if not step or not step[1] or max(map(abs, step)) >= 2**60:
+        return []
+    candidates = [Strides(key, mod, base, weight, step, rev) for rev in (False, True)]
+    candidates = [m for m in candidates if list(m.plans(schema)) and matches_observations(schema, m, oracle)]
+    rng = Random(seed ^ 0x5A36)
+    for i in range(20):
+        if not candidates:
+            return []
+        word = rng.choices([u[1] for u, _ in rows] + [hi], k=rng.randint(3, width))
+        value = ask(word)
+        candidates = [m for m in candidates if m.evaluate({key: word}) == value]
+    if len(candidates) != 1:
+        return []
+    log("stride-recovery", supports=rows, step=step, reverse=candidates[0].reverse)
+    return candidates

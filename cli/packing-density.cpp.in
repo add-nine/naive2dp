@@ -1,0 +1,46 @@
+struct Item{long long weight,value,stock;};
+vector<Item> items;
+for(int i=0;i<n;++i){
+    long long value=REWARD;
+    if(value>0)items.push_back({COIN,value,LIMIT});
+}
+// 重さ当たりの価値で並べ、最初に入り切らない品物までを選ぶ。
+sort(items.begin(),items.end(),[](Item a, Item b){
+    return (__int128)a.value*b.weight>(__int128)b.value*a.weight;
+});
+constexpr int b=MAXW;
+constexpr int radius=2*b*b+b;
+array<long long,b+1> chosen{};
+long long left=capacity,prefix=0;
+bool all_fit=true;
+for(auto [w,v,k]:items){
+    long long num=min(k,left/w);
+    chosen[w]+=num;
+    left-=num*w;
+    prefix+=num*v;
+    if(num<k){all_fit=false;break;}
+}
+if(all_fit)return prefix;
+// 同じ重さの交換で、最適解との差を片側ごとに radius 以下にできる。
+array<long long,b+1> fixed{},free_count{};
+for(int w=1;w<=b;++w){
+    fixed[w]=max(0LL,chosen[w]-radius/w);
+    free_count[w]=chosen[w]-fixed[w]+radius/w;
+}
+long long ans=0;
+vector<pair<int,long long>> options;
+for(auto [w,v,k]:items){
+    long long use=min(k,fixed[w]);
+    fixed[w]-=use;
+    ans+=v*use;
+    capacity-=w*use;
+    long long take=min(k-use,free_count[w]);
+    free_count[w]-=take;
+    for(long long j=0;j<take;++j)options.emplace_back(w,v);
+}
+// 確定した分を除いた小さな容量だけを調べる。
+vector<long long> dp(capacity+1);
+for(auto [w,v]:options){
+    for(long long j=capacity;j>=w;--j)dp[j]=max(dp[j],dp[j-w]+v);
+}
+return ans+dp[capacity];

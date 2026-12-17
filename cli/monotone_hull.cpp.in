@@ -1,0 +1,23 @@
+using Wide=__int128_t;
+struct Line{
+    Wide m,b;
+    Wide eval(Wide p)const{return m*p+b;}
+};
+// 傾きが単調に減少する。最小値を取る区間がなくなった直線を除く。
+deque<Line> hull;
+auto add=[&](Line f){
+    if(!hull.empty()&&hull.back().m==f.m){
+        if(hull.back().b<=f.b)return;
+        hull.pop_back();
+    }
+    while(hull.size()>=2){
+        auto a=hull[hull.size()-2],b=hull.back();
+        if((b.b-a.b)*(b.m-f.m)<(f.b-b.b)*(a.m-b.m))break;
+        hull.pop_back();
+    }
+    hull.push_back(f);
+};
+auto query=[&](Wide p){
+    while(hull.size()>=2&&hull[0].eval(p)>=hull[1].eval(p))hull.pop_front();
+    return hull.front().eval(p);
+};

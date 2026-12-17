@@ -191,6 +191,50 @@ def challenges(arity, upper, seed):
                 yield tuple(rng.choices(range(arity), k=n))
 
 
+def score_scales(schema, oracle, samples, n, cols, bounds):
+    """Discard impossible additive scores before reconstructing a control."""
+    scales = {
+        False: min(hi - lo for lo, hi in bounds),
+        True: min(min(-lo, hi) for lo, hi in bounds),
+    }
+    scales = {skip: min(10**6, scale) for skip, scale in scales.items() if scale >= 2}
+    anchors = {}
+
+    def check(obj, value):
+        # At a fixed length every path keeps its fees and eligibility. Its
+        # change lies between the sums of the row minima and maxima. Both
+        # extrema over paths satisfy the same bounds. Skipping adds a zero.
+        x, old = anchors.setdefault(obj[n], (obj, value))
+        if x is obj or old == value == -1:  # A whole length may be unreachable.
+            return
+        lower = upper = optional_lower = optional_upper = 0
+        for i in range(obj[n]):
+            delta = [c.value(obj, i) - c.value(x, i) for c in cols]
+            lo, hi = min(delta), max(delta)
+            lower += lo
+            upper += hi
+            optional_lower += min(0, lo)
+            optional_upper += max(0, hi)
+        if not lower <= value - old <= upper:
+            scales.pop(False, None)
+        if not optional_lower <= value - old <= optional_upper:
+            scales.pop(True, None)
+
+    for obj, value in samples:
+        if not scales:
+            return {}
+        check(obj, value)
+    # Equal shifts give an exact identity when every row must be used.
+    if scales:
+        row = [lo for lo, _ in bounds]
+        anchors.pop(1, None)
+        for delta in (0, 2):
+            obj = {n: 1, **make_rows(cols, [[v + delta for v in row]])}
+            if schema.within_small(obj) and schema.domain.legal(obj):
+                check(obj, oracle.ask(obj))
+    return scales
+
+
 def infer_choices(schema, oracle, samples, seed, log):
     cols = columns(schema)
     if len(cols) < 2 or schema.kind not in ("int", "int64", "modular", "bool"):
@@ -218,9 +262,8 @@ def infer_choices(schema, oracle, samples, seed, log):
         if schema.kind not in ("int", "int64"):
             return []
         modes = [Algebra.MAX, Algebra.MIN]
-    for skip in (False, True):
-        if k and skip:
-            continue
+    scales = {False: 0} if k else score_scales(schema, oracle, samples, n, cols, bounds)
+    for skip, scale in scales.items():
         actions = cols + ((None,) if skip else ())
         arity = len(actions)
         words = tuple(challenges(arity, high, seed))
@@ -228,7 +271,7 @@ def infer_choices(schema, oracle, samples, seed, log):
             direction = 1 if mode == Algebra.MAX else -1
             modulus = schema.output.get("modulus", 0)
 
-            def probe(word, arity=arity, skip=skip, direction=direction):
+            def probe(word, arity=arity, skip=skip, direction=direction, scale=scale):
                 size = len(word)
                 if not low <= size <= high:
                     raise Unobservable("unavailable length")
@@ -245,12 +288,9 @@ def infer_choices(schema, oracle, samples, seed, log):
                     if y not in (0, 1):
                         raise Unsupported("not a single-path observation")
                     return 0 if y else None
+
                 # A different action loses at least one unit of scale. The
                 # residual is flat across scales only for the target word.
-                scale = min(10**6, min(min(-lo, hi) if skip else hi - lo for lo, hi in bounds))
-                if scale < 2:
-                    raise Unobservable("insufficient score separation")
-
                 def score(b):
                     rows = []
                     base = 0

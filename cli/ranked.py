@@ -1,8 +1,11 @@
 """Ordered extensions of a prefix: ranks without replacement and bounded radix words."""
 
 from dataclasses import asdict, dataclass
-from itertools import product
+from itertools import pairwise, product
+from math import isqrt
+from random import Random
 
+from history import matches_observations
 from indexed import Plan
 
 
@@ -10,8 +13,9 @@ from indexed import Plan
 class RankExtension:
     field: str
     n: str
-    guards: tuple[tuple[str, int], ...]
+    weights: tuple[tuple[str, int, int], ...]
     modulus: int
+    compare: bool = False
 
     def describe(self):
         return {"topology": "scan", "operator": "rank-insertion", **asdict(self)}
@@ -22,42 +26,100 @@ class RankExtension:
             yield Plan("rank-prefix", "O(N²)", 2 * count * count, 2 * count, 16 * count)
 
     def evaluate(self, x):
-        guard = dict(self.guards)
+        weights = {c: (up, down) for c, up, down in self.weights}
         # Retain the used ranks explicitly in the small interpreter.
         n = x[self.n]
         table = {(1 << r, r): 1 for r in range(n)}
-        for c in x[self.field]:
+        symbols = x[self.field]
+        if self.compare:
+            symbols = ("<" if u < v else ">" if u > v else "=" for u, v in pairwise(symbols))
+        for c in symbols:
             nxt = {}
             for (bits, prev), count in table.items():
                 for j in range(n):
-                    if bits >> j & 1 or not guard[c] >> (prev < j) & 1:
+                    w = weights[c][prev > j]
+                    if bits >> j & 1 or not w:
                         continue
                     key = bits | 1 << j, j
-                    nxt[key] = (nxt.get(key, 0) + count) % self.modulus
+                    nxt[key] = (nxt.get(key, 0) + count * w) % self.modulus
             table = nxt
         return sum(table.values()) % self.modulus
 
     def cpp(self, plan):
-        masks = "".join(f"if(c=={ord(c)})guard={mask};" for c, mask in self.guards)
+        if self.compare:
+            start = f"""const auto& a=x.{self.field};
+                for(int i=1;i<x.{self.n};++i){{
+                    char c=a[i-1]<a[i]?'<':a[i-1]>a[i]?'>':'=';"""
+        else:
+            start = f"for(char c:x.{self.field}){{"
+        weights = "".join(
+            f"if(c=={repr(c) if self.compare else ord(c)}){{up={u};down={v};}}" for c, u, v in self.weights
+        )
         return f"""Answer solve(const Input& x){{
             // 追加する要素の相対順位を決める。既使用の値は順位だけで区別する。
             constexpr int mod={self.modulus};
             vector<long long> row{{1}};
-            for(char c:x.{self.field}){{
-                int guard=0;
-                {masks}
+            {start}
+                int up=0,down=0;
+                {weights}
+                // 新しい順位より低い側と高い側を累積和で集計する。
                 long long sum=accumulate(row.begin(),row.end(),0LL)%mod,left=0;
                 vector<long long> next(row.size()+1);
                 for(size_t j=0;j<next.size();++j){{
-                    if(guard&1)next[j]=sum-left+mod;
-                    if(guard&2)next[j]+=left;
-                    next[j]%=mod;
+                    next[j]=(left*up+(sum-left+mod)*down)%mod;
                     if(j<row.size())left=(left+row[j])%mod;
                 }}
                 row.swap(next);
             }}
             return accumulate(row.begin(),row.end(),0LL)%mod;
         }}"""
+
+
+def infer_ranks(schema, oracle, seed, log):
+    shape = schema.integer_sequence()
+    if schema.kind != "modular" or not shape:
+        return []
+    n, key, _ = shape
+    low, high = schema.small_bounds(n)
+    lo, hi = schema.small_bounds(key + "[$i]")
+    if low != 1 or not 5 <= high <= 10 or hi - lo < 2 or schema.fields[n]["min"] != 1:
+        return []
+
+    def ask(a):
+        return oracle.ask({n: len(a), key: a})
+
+    if ask([lo]) != 1:
+        return []
+    # A pair measures S = up+down. Over the six permutations of a triple,
+    # 3*S_i*S_j - 2*answer(i,j) = (up_i-down_i)*(up_j-down_j).
+    # This determines all differences up to reversing the hidden ranks.
+    mod = schema.output["modulus"]
+    steps = (-1, 0, 1)
+    sums = [ask([lo + 1, lo + 1 + i]) for i in steps]
+    if not any(sums) or max(sums) > 64 or 6 * max(sums) ** 2 >= mod:
+        return []
+    matrix = [
+        [3 * s * t - 2 * ask([lo + 1 - i, lo + 1, lo + 1 + j]) for j, t in zip(steps, sums, strict=True)]
+        for i, s in zip(steps, sums, strict=True)
+    ]
+    pivot = max(range(3), key=lambda j: matrix[j][j])
+    root = isqrt(max(0, matrix[pivot][pivot]))
+    diff = [z // root if root else 0 for z in matrix[pivot]]
+    if any(diff[i] * diff[j] != matrix[i][j] for i, j in product(range(3), repeat=2)):
+        return []
+    if any(abs(d) > s or (s - d) % 2 for d, s in zip(diff, sums, strict=True)):
+        return []
+    weights = tuple((c, (s + d) // 2, (s - d) // 2) for c, s, d in zip(">=<", sums, diff, strict=True))
+    model = RankExtension(key, n, weights, mod, True)
+    if not matches_observations(schema, model, oracle):
+        return []
+    rng = Random(seed ^ 0x62AB)
+    for i in range(18):
+        a = rng.choices([lo, lo + 1, hi, rng.randint(lo, hi)], k=rng.randint(4, min(7, high)))
+        if ask(a) != model.evaluate({n: len(a), key: a}):
+            return []
+    log("rank-factorization", sums=sums, differences=diff, weights=weights)
+    return [model]
 
 
 @dataclass(frozen=True)
@@ -202,7 +264,8 @@ def extensions(schema):
         mod = schema.output["modulus"]
         if spec.get("offset") == -1 and len(chars) <= 3 and schema.small_bounds(n)[1] <= 10:
             for guards in product((1, 2, 3), repeat=len(chars)):
-                yield RankExtension(key, n, tuple(zip(chars, guards, strict=True)), mod)
+                weights = tuple((c, g >> 1, g & 1) for c, g in zip(chars, guards, strict=True))
+                yield RankExtension(key, n, weights, mod)
         radix = len(chars)
         if (
             not 2 <= radix <= 10

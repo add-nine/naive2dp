@@ -3,7 +3,7 @@
 from fractions import Fraction
 
 
-def fit_integer(rows):
+def fit_integer(rows, *, unique=False):
     """Exact echelon reduction, preferring earlier features on ties."""
     pivots = {}
     width = None
@@ -21,7 +21,7 @@ def fit_integer(rows):
                 return None
         else:
             pivots[j] = row
-    if not pivots:
+    if not pivots or (unique and len(pivots) < width):
         return None
     weights = [0] * width
     for i, row in sorted(pivots.items(), reverse=True):

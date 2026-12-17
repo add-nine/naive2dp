@@ -1,0 +1,21 @@
+// 同じ重みの品物を集め、容量を下の桁から処理する。
+constexpr int base=RADIX;
+vector<vector<long long>> levels(64);
+for(int i=0;i<n;++i){
+    long long value=REWARD;
+    if(value>0)levels[COIN].push_back(value);
+}
+long long ans=0;
+for(int e=0;capacity>0;++e,capacity/=base){
+    auto& values=levels[e];
+    sort(values.rbegin(),values.rend());
+    int j=0,m=values.size();
+    for(;j<m&&j<capacity%base;++j)ans+=values[j];
+    // 残りは基数個ずつまとめ、次の重みの品物にする。端数は価値 0 で補う。
+    while(j<m){
+        long long sum=0;
+        for(int k=0;k<base&&j<m;++k)sum+=values[j++];
+        levels[e+1].push_back(sum);
+    }
+}
+return ans;

@@ -1,0 +1,17 @@
+// 種類ごとに各容量で得られる最大値を計算する。
+vector dp(GROUPS,vector<long long>(capacity+1));
+for(int i=0;i<n;++i){
+    auto& row=dp[CLASS-LOW];
+    long long w=COIN,value=REWARD;
+    for(long long j=capacity;j>=w;--j)row[j]=max(row[j],row[j-w]+value);
+}
+// 各種類で目標値を達成する最小費用の合計を調べる。
+long long lo=0,hi=dp.front().back();
+for(const auto& row:dp)hi=min(hi,row.back());
+while(lo<hi){
+    long long mid=lo+(hi-lo)/2+1,need=0;
+    for(const auto& row:dp)need+=lower_bound(row.begin(),row.end(),mid)-row.begin();
+    if(need<=capacity)lo=mid;
+    else hi=mid-1;
+}
+return lo;

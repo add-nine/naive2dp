@@ -1,0 +1,17 @@
+vector<long long> dp(capacity+1);
+for(int i=0;i<n;++i){
+    long long w=COIN,value=REWARD,k=LIMIT;
+    if(w>capacity||value<=0||k==0)continue;
+    // 同じ余りの列で、個数制限内の最大値を管理する。
+    for(int r=0;r<w;++r){
+        deque<pair<long long,__int128>> q;
+        for(long long j=r,t=0;j<=capacity;j+=w,++t){
+            while(!q.empty()&&q.front().first<t-k)q.pop_front();
+            __int128 z=dp[j]-(__int128)t*value;
+            while(!q.empty()&&q.back().second<=z)q.pop_back();
+            q.emplace_back(t,z);
+            dp[j]=q.front().second+(__int128)t*value;
+        }
+    }
+}
+return dp.back();

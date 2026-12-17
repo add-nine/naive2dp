@@ -1,0 +1,69 @@
+#include <atcoder/segtree>
+
+Answer solve(const Input& x) {
+    using V = long long;
+    struct Event {
+        array<V, 3> key;
+        V score;
+        auto operator<=>(const Event&) const = default;
+    };
+    int n = x.@N;
+    vector<Event> events;
+    vector<V> keys;
+
+    // 原点から進める点を、各座標が減らないように進む問題に変換する。
+    for (int i = 0; i < n; ++i) {
+        array<V, 3> key = {@KEY};
+        if (ranges::min(key) < 0) continue;
+        events.push_back({key, @V});
+        keys.push_back(key[1]);
+    }
+    @SORT
+    sort(keys.begin(),keys.end());
+    keys.erase(unique(keys.begin(),keys.end()),keys.end());
+    int m = keys.size();
+    auto rank_of = [&](V y) {
+        return int(lower_bound(keys.begin(),keys.end(),y)-keys.begin())+1;
+    };
+
+    // Fenwick 木の各区間で実際に更新する座標だけを圧縮する。
+    vector<vector<V>> coords(m+1);
+    for (const auto& e : events) {
+        for (int j=rank_of(e.key[1]);j<=m;j+=j&-j) coords[j].push_back(e.key[2]);
+    }
+    constexpr auto op=[](V a,V b){return max(a,b);};
+    constexpr auto zero=[](){return 0LL;};
+    vector<atcoder::segtree<V,op,zero>> tree;
+    tree.reserve(m+1);
+    for (auto& v : coords) {
+        sort(v.begin(),v.end());
+        v.erase(unique(v.begin(),v.end()),v.end());
+        tree.emplace_back(int(v.size()));
+    }
+
+    // 二つの座標がともに上限を満たす点から、得点の最大値を取る。
+    auto query = [&](int j,V z,bool strict) {
+        V best=0;
+        for (;j>0;j-=j&-j) {
+            const auto& v=coords[j];
+            auto end=strict?lower_bound(v.begin(),v.end(),z):upper_bound(v.begin(),v.end(),z);
+            best=max(best,tree[j].prod(0,int(end-v.begin())));
+        }
+        return best;
+    };
+    V ans=0;
+    for (int i=0;i<ssize(events);++i) {
+        @MERGE
+        int j=rank_of(events[i].key[1]);
+        V z=events[i].key[2];
+        V score=events[i].score+@QUERY;
+        ans=max(ans,score);
+        // この点を終点とする得点を後続の点から参照できるようにする。
+        for (;j<=m;j+=j&-j) {
+            const auto& v=coords[j];
+            int k=lower_bound(v.begin(),v.end(),z)-v.begin();
+            tree[j].set(k,max(tree[j].get(k),score));
+        }
+    }
+    return ans;
+}

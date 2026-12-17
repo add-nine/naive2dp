@@ -13,7 +13,7 @@ def multiply(row, matrix, mod):
     return tuple(sum(a * b for a, b in zip(row, col, strict=True)) % mod for col in zip(*matrix, strict=True))
 
 
-def basis(table, modulus):
+def basis(table, modulus, *, limit=8):
     """Select an invertible minor. Over composite rings only use unit pivots."""
     rows = []
     echelon = {}
@@ -24,7 +24,7 @@ def basis(table, modulus):
         if not any(row):
             continue
         j = next((k for k, a in enumerate(row) if gcd(a, modulus) == 1), None)
-        if j is None or len(rows) >= 8:
+        if j is None or len(rows) >= limit:
             raise Unsupported("no small invertible observational basis")
         inv = pow(row[j], -1, modulus)
         echelon[j] = [v * inv % modulus for v in row]
