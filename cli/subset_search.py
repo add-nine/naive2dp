@@ -5,11 +5,14 @@ from itertools import combinations, product
 
 from choices import ref
 from conflicts import Exclusion, Relation
+from factorization import conjunctions
 from history import matches_observations
 from identify import observations
 from indexed import Algebra
 from projection import Projected, coordinates, primitive
-from quotient_search import infer_fraction, infer_quotients
+from quotient import Axis
+from quotient_search import infer_fraction, infer_quotients, single_axes
+from residual import Unsupported
 from subset import Layout, SubsetProbe, learnable, objectives, subset_sums
 
 
@@ -322,7 +325,7 @@ def infer_equations(layout, witnesses, hints):
 
 def hits(layout, eq, obj):
     shifts, target = coordinates(layout, eq, obj)
-    return sum(1 << i for i, s in enumerate(subset_sums(shifts)) if i and s == target)
+    return sum(1 << i for i, s in enumerate(subset_sums(shifts)) if s == target)
 
 
 def spacing_rules(layout, schema):
@@ -344,65 +347,92 @@ def conflict_masks(rule, layout, x):
     return sum(1 << mask for mask in range(1, 1 << n) if any(mask & p == p for p in pairs))
 
 
-def infer_projection(layout, schema, oracle, samples, rng, hints, log):
-    if any(y < -1 for _, y in samples) or schema.small_bounds(layout.length)[0] > 8:
-        return []
-    witnesses = evidence(layout, schema, oracle, samples, rng)
-    equations = infer_equations(layout, witnesses, hints)
-    small = sorted(
-        ((x, y) for x, y in observations(schema, oracle) if x[layout.length] <= 8),
-        key=lambda xy: (xy[1] <= 0, xy[0][layout.length]),
-    )
-    if len({y for _, y in small}) < 2:
-        return []
-    # Evaluate possible guards once on each input. Their intersection is
-    # exactly the subset language of the product of the two coordinates.
-    admissible = {}
-    for eq in equations:
-        oracle.budget.remaining()
-        signatures = []
-        for x, y in small:
-            masks = hits(layout, eq, x)
-            if y > 0 and not masks:
-                break
-            signatures.append(masks)
+def observation_test(probes, objective):
+    """Convert an aggregate answer into constraints on accepted subsets."""
+    forbidden = 0
+    required = []
+    counts = []
+    for probe, y, shift, full in probes:
+        if objective.optimize:
+            if y == -1:
+                forbidden |= full
+                continue
+            totals = probe.totals(objective.score)
+            equal = better = 0
+            for i, score in enumerate(totals):
+                if score == y:
+                    equal |= 1 << i
+                elif (score < y) == (objective.algebra == Algebra.MIN):
+                    better |= 1 << i
+            if not equal:
+                return None
+            required.append((equal << shift, 1))
+            forbidden |= better << shift
+        elif y < 0 or y > full.bit_count():
+            return None
+        elif not y and (not objective.modulus or objective.modulus > full.bit_count()):
+            forbidden |= full
         else:
-            admissible[eq] = signatures
-    log("projection", witnesses=len(witnesses), equations=len(equations), surviving=len(admissible))
-    scores = list(objectives(layout, schema))
+            if y:
+                required.append((full, y))
+            if objective.algebra == Algebra.COUNT:
+                counts.append((full, y))
 
-    probes = [(SubsetProbe(x, x[layout.length]), y) for x, y in small]
+    def conflict(active):
+        for bits, minimum in required:
+            if (bits & active).bit_count() < minimum:
+                return None
+        if bad := active & forbidden:
+            return bad & -bad
+        for bits, y in counts:
+            survivors = active & bits
+            count = survivors.bit_count()
+            if (count % objective.modulus if objective.modulus else count) != y:
+                return survivors
+        return 0
 
-    def fit(axes, signatures, spacing=None):
-        possible = scores
-        signal = False
-        for (probe, y), masks in zip(probes, signatures, strict=True):
-            signal |= bool(masks)
-            possible = [o for o in possible if probe.evaluate(masks, o) == y]
-            if not possible:
-                return []
-        return [Projected(layout, axes, o, spacing) for o in possible] if signal else []
+    return conflict, forbidden
 
+
+def compose(layout, probes, signatures, scores, budget, *, mixed):
+    """Choose guards jointly, without assuming their individual answers match."""
+    universe = sum(full for _, _, _, full in probes)
+    nonempty = universe ^ sum(1 << shift for _, _, shift, _ in probes)
     models = []
-    for eq, signatures in admissible.items():
-        models.extend(fit((eq,), signatures))
-    if len(admissible) <= 64 and (not models or len(layout.parameters) >= 2):
-        for first, second in combinations(admissible, 2):
-            oracle.budget.remaining()
-            both = [a & b for a, b in zip(admissible[first], admissible[second], strict=True)]
-            models.extend(fit((first, second), both))
-    # A prefix can be joined to the next selected element when all conflicting
-    # predecessors form a suffix of the sorted prefix.
-    if 0 < len(admissible) <= 32 and len(layout.fields) >= 2:
-        for rule in spacing_rules(layout, schema):
-            oracle.budget.remaining()
-            forbidden = [conflict_masks(rule, layout, x) for x, _ in small]
-            for eq, signatures in admissible.items():
-                restricted = [m & ~bad for m, bad in zip(signatures, forbidden, strict=True)]
-                models.extend(fit((eq,), restricted, rule))
-    if not models or len(models) > 256:
-        log("subset-prune", consistent=len(models), limit=256)
-        return []
+    for objective, (test, forbidden) in scores:
+        for active in (nonempty, universe) if mixed else (nonempty,):
+            # The second search only adds answers that actually use the empty
+            # subset. Once no empty subset survives, the first search covers it.
+            def check(bits, active=active, test=test):
+                return None if active == universe and not bits & ~nonempty else test(bits)
+
+            for guards in conjunctions(active, signatures, check, budget, forbidden=forbidden):
+                bounds = tuple(a for a in guards if isinstance(a, Axis))
+                if mixed and not bounds:
+                    continue
+                spacing = [g for g in guards if isinstance(g, Relation)]
+                if len(spacing) > 1:
+                    continue
+                equations = tuple(g for g in guards if isinstance(g, tuple))
+                if not equations and not bounds:
+                    continue
+                if active == universe:
+                    accepted = nonempty
+                    for rule in guards:
+                        accepted &= signatures[rule]
+                    if test(accepted) == 0:
+                        continue
+                models.append(
+                    Projected(
+                        layout, equations, objective, next(iter(spacing), None), bounds, active == universe
+                    )
+                )
+                if len(models) > 256:
+                    raise Unsupported("too many consistent subset models")
+    return models
+
+
+def fit_guards(layout, schema, oracle, rng, models):
     models = [m for m in models if matches_observations(schema, m, oracle)]
     if models:
         axes = list(dict.fromkeys(eq for model in models for eq in model.equations))
@@ -417,6 +447,70 @@ def infer_projection(layout, schema, oracle, samples, rng, hints, log):
     return separate(models, layout, schema, oracle, rng, interview)
 
 
+def subset_constraints(layout, schema, oracle, samples, rng, hints, log):
+    if any(y < -1 for _, y in samples) or schema.small_bounds(layout.length)[0] > 8:
+        return
+    witnesses = evidence(layout, schema, oracle, samples, rng)
+    small = sorted(
+        ((x, y) for x, y in observations(schema, oracle) if x[layout.length] <= 8),
+        key=lambda xy: (xy[1] <= 0, xy[0][layout.length]),
+    )
+    if len({y for _, y in small}) < 2:
+        return
+    # Bound the working table only. Every surviving model is checked against
+    # all observations by its independent sparse interpreter.
+    if len(small) > 96:
+        small = [small[i * (len(small) - 1) // 95] for i in range(96)]
+    probes = []
+    offset = 0
+    for x, y in small:
+        n = x[layout.length]
+        full = ((1 << (1 << n)) - 1) << offset
+        probes.append((SubsetProbe(x, n), y, offset, full))
+        offset += 1 << n
+    scores = [(o, test) for o in objectives(layout, schema) if (test := observation_test(probes, o))]
+    if not scores:
+        return
+    signatures = {}
+
+    def record(rule, evaluate):
+        oracle.budget.remaining()
+        accepted = 0
+        for probe, y, shift, full in probes:
+            masks = evaluate(probe) & (full >> shift)
+            if y > 0 and not masks or y > 1 and not masks & ~1:
+                return
+            accepted |= masks << shift
+        signatures[rule] = accepted
+
+    equations = infer_equations(layout, witnesses, hints)
+    for eq in equations:
+        record(eq, lambda p, eq=eq: hits(layout, eq, p.obj))
+    log("projection", witnesses=len(witnesses), equations=len(equations), surviving=len(signatures))
+    have_equations = bool(signatures)
+
+    def fit(mixed):
+        if not mixed and not have_equations:
+            return []
+        try:
+            models = compose(layout, probes, signatures, scores, oracle.budget, mixed=mixed)
+        except Unsupported as error:
+            log("subset-prune", reason=str(error))
+            return []
+        log("subset-prune", consistent=len(models), guards=len(signatures), mixed=mixed)
+        return fit_guards(layout, schema, oracle, rng, models) if models else []
+
+    for rule in spacing_rules(layout, schema):
+        record(rule, lambda p, rule=rule: ~conflict_masks(rule, layout, p.obj))
+    yield fit(False)
+
+    # Add the bounded axes only when the simpler schedules failed.
+    columns = [c for c in layout.fields if c.minimum >= 0]
+    for axis in single_axes(layout, schema, columns):
+        record(axis, lambda p, axis=axis: p.accepted((axis,)))
+    yield fit(True)
+
+
 def subset_groups(schema, oracle, samples, seed, hints, log):
     layout = Layout.from_schema(schema)
     if not layout or not samples:
@@ -425,10 +519,12 @@ def subset_groups(schema, oracle, samples, seed, hints, log):
     hints = hints.get("subset", {})
     if not hints.get("equations"):
         yield infer_exclusion(layout, schema, oracle, samples, rng, hints)
-    yield infer_projection(layout, schema, oracle, samples, rng, hints, log)
+    combined = subset_constraints(layout, schema, oracle, samples, rng, hints, log)
+    yield next(combined, [])
     if hints.get("equations"):
         yield infer_exclusion(layout, schema, oracle, list(observations(schema, oracle)), rng, hints)
     for infer in (infer_quotients, infer_fraction):
         models = infer(layout, schema, oracle, log)
         if models:
             yield separate(models, layout, schema, oracle, rng, interview)
+    yield from combined

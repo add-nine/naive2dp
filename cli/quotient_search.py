@@ -11,27 +11,36 @@ from quotient import Axis, FractionBound, Quotient
 from subset import Objective, RowCost, SubsetProbe, objectives
 
 
-def predicates(layout, schema, columns):
-    by_param = []
+def single_axes(layout, schema, columns):
     for p in layout.parameters:
         lo = schema.fields[p]["min"]
-        if lo < 0:
-            continue
-        tests = ["==", "<=", ">="]
-        if lo > 0:
-            tests += ["%==", "%!="]
-        group = [Axis(c, op, p) for c, op in product(columns, tests)]
-        by_param.append(group)
-        for a in group:
-            yield (a,)
-    for left, right in combinations(by_param, 2):
-        for a, b in product(left, right):
-            if a.column != b.column or a.test != b.test:
-                yield a, b
+        if lo >= 0:
+            tests = ["==", "<=", ">="]
+            if lo > 0:
+                tests += ["%==", "%!="]
+            for c, op in product(columns, tests):
+                yield Axis(c, op, p)
     for c in columns:
         for k in range(2, 33):
             for op in ("%==", "%!="):
-                yield (Axis(c, op, k),)
+                yield Axis(c, op, k)
+
+
+def predicates(layout, schema, columns):
+    by_param = {}
+    constants = []
+    for axis in single_axes(layout, schema, columns):
+        if isinstance(axis.bound, int):
+            constants.append(axis)
+        else:
+            by_param.setdefault(axis.bound, []).append(axis)
+            yield (axis,)
+    for left, right in combinations(by_param.values(), 2):
+        for a, b in product(left, right):
+            if a.column != b.column or a.test != b.test:
+                yield a, b
+    for axis in constants:
+        yield (axis,)
 
 
 def branches(layout, schema, data, axes):

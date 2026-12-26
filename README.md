@@ -27,6 +27,8 @@ g++-15 -std=c++23 -O2 -Ithird_party/ac-library solver.cpp -o solver
 printf '4\nAABB\n' | ./solver
 ```
 
+ビット全探索や DFS、順列列挙の一部では、愚直解の C++ を解析して、続きを決めるために必要な値を探します。[任意の依存パッケージ](docs/getting-started.md#準備)を導入すると、通常の `derive` でこの方法も試します。例えば複数の引数を更新する DFS で、[二つの合計の差だけを状態にする](docs/algorithms.md#二つの合計の差だけを状態にする例)ことがあります。[対応する全探索と変換例](docs/algorithms.md#全探索から状態を作る)を参照してください。
+
 ## 全探索を DP に変換する
 
 例えば、整数列から隣り合う 2 個を同時に選ばず、和を最大にします。[この例の全文](examples/rolling/problem.cpp)は次のとおりです。
@@ -116,7 +118,9 @@ Answer naive(const Input& x) {
 
 ## どんな問題を扱えるか
 
-文字列、部分集合、順列、区間更新、木、数列などが対象です。[ナップサックの例](examples/knapsack/problem.cpp)では、部分集合の全探索から重さごとに最大価値を求める DP を推定します。[区間更新の例](examples/range-updates/problem.cpp) では、要素を直接更新する関数から、AC Library の遅延セグメント木を使う提出コードを生成できます。[DP を導出するしくみ](docs/algorithms.md)も参照してください。
+文字列、部分集合、順列、区間更新、木、数列などが対象です。[ナップサックの例](examples/knapsack/problem.cpp)では、部分集合の全探索から重さごとに最大価値を求める DP を推定します。[区間更新の例](examples/range-updates/problem.cpp) では、要素を直接更新する関数から、AC Library の遅延セグメント木を使う提出コードを生成できます。
+
+複数の列を受け取る問題では、[答えを独立した部分に分ける方法](docs/algorithms.md#答えを独立した部分に分ける)も試します。部分ごとの答えや分け方の指定は不要です。[導出の流れ](docs/algorithms.md#dp-を導出するしくみ)と採用条件も参照してください。
 
 `derive` は対応する形の再帰ラムダを自動で解析します。探索を広げるときは `derive --analyze` も試せます。[完全順列の例](examples/derangements/problem.cpp)では、選んだ順番を `vector<int>` に記録しているだけの愚直解から、使用済みの集合を状態とする O(N 2^N) の DP を生成します。[対応する再帰の書き方](cli/README.md#再帰の続きを調べる)も参照してください。
 

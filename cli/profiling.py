@@ -37,6 +37,10 @@ def trials(schema, limits):
     for key in limits.keys() - schema.lengths:
         if key in manual and manual[key][1] > 16:
             steps.append(min(128, manual[key][1]))
+            # A high lower bound can collapse an independent target to a
+            # single value before the first identifying observation.
+            if manual[key][0] >= 8:
+                steps.append(manual[key][1])
     # Targets are constructed from the rows, not independent knobs.
     totals = [r for r in schema.domain.constraints if r["kind"] == "column_sum"]
     last = None
@@ -87,6 +91,8 @@ def training_schemas(schema):
                 continue
             lo, hi = ranges[key]
             cap = 4 if key in grid else 8
+            if key not in schema.lengths and lo >= cap:
+                continue
             ranges[key] = [lo, min(hi, max(lo, cap))]
         # Small coordinates produce collisions and intervals inside small arrays.
         # Keep the full value range for validation and for the second pass.
@@ -180,7 +186,10 @@ def profile(schema, oracle, args, meta, binary_hash):
             if elapsed > min(0.35, 2 * oracle.timeout):
                 break
         if selected is None:
-            raise Failure("OracleRangeInsufficient", "no complete joint profile, use @small and --no-profile")
+            raise Failure(
+                "OracleRangeInsufficient",
+                "no complete joint profile, use @small and --no-profile",
+            )
     finally:
         schema.small = selected if selected is not None else original
         report["selected_ranges"] = schema.small

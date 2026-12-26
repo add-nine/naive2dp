@@ -7,6 +7,7 @@ from pathlib import Path
 
 from checker import check_control
 from contract import Failure, require
+from decompose import Sum
 from indexed import NoSchedule
 from kernels import Kernel, indexed_portfolio
 from process import ROOT, execute, formatted, toolchain
@@ -146,150 +147,112 @@ int main() {{
     )
 
 
-def synthesize(schema, source, oracle, args, log, compile_unit, report):
-    if schema.function == "step":
-        report.update(
-            assistance_level="O2",
-            model={
-                "topology": "dag+self-loop or finite positive-cost cycle",
-                "operators": ["decision", "chance"],
-                "storage": "long double",
-            },
-            plan={
-                "schedule": "bellman",
-                "symbolic_operations": "O((states + branches) log states + policy iterations × (states³ + branches))",
-            },
-        )
-        return formatted(step_source(schema, source, False)), None, set()
-    infeasible = None
+def from_source(schema, source, oracle, args, log, compile_unit, report, attempt):
+    from continuations import discover, recursive_model
 
-    def attempt(infer, *params):
-        nonlocal infeasible
-        try:
-            return infer(*params)
-        except NoSchedule as error:
-            log("infeasible", stage_name=infer.__name__, reason=str(error))
-            infeasible = error
-            return None
-
-    if args.analyze or getattr(args, "recursion", None) or getattr(args, "layered", None):
-        from continuations import discover, recursive_model
-
-        if candidate := getattr(args, "recursion", None):
-            result = attempt(recursive_model, schema, candidate, oracle, args, compile_unit, log, report)
-            if result:
-                code, reference = result
-                return (
-                    formatted(schema.header() + code + solver_main(schema)),
-                    reference,
-                    set(),
-                )
-
-        traced = attempt(discover, schema, source, oracle, args, log, compile_unit) if args.analyze else None
-        if traced:
-            model, plan, probe = traced
-            report.update(
-                assistance_level="O1",
-                model=model.describe(),
-                plan=asdict(plan),
-                interventions={"requests": probe.requests, "inputs": len(probe.seen)},
-            )
+    if candidate := getattr(args, "recursion", None):
+        result = attempt(recursive_model, schema, candidate, oracle, args, compile_unit, log, report)
+        if result:
+            code, reference = result
             return (
-                formatted(schema.header() + model.cpp(plan) + solver_main(schema)),
-                model,
-                probe.seen,
+                formatted(schema.header() + code + solver_main(schema)),
+                reference,
+                set(),
             )
 
-        candidate = getattr(args, "layered", None)
-        if candidate:
-            plan = candidate.plan(schema)
-            if plan.fits(args) and plan.live_cells < 2**31:
-                from frontier import Frontier, observe_projection
+    traced = attempt(discover, schema, source, oracle, args, log, compile_unit) if args.analyze else None
+    if traced:
+        model, plan, probe = traced
+        report.update(
+            assistance_level="O1",
+            interventions={"requests": probe.requests, "inputs": len(probe.seen)},
+        )
+        return emit(schema, (model, plan, probe.seen), report)
 
-                info = candidate.describe()
-                probes = set()
-                if isinstance(candidate, Frontier):
-                    info["trace"], probes = observe_projection(
-                        candidate, schema, oracle, compile_unit, args.seed
-                    )
-                report.update(assistance_level="O1", model=info, plan=asdict(plan))
-                log(
-                    "plan",
-                    schedule=plan.schedule,
-                    operations=plan.operations,
-                    cells=plan.live_cells,
-                    bytes=plan.peak_bytes,
-                )
-                return (
-                    formatted(schema.header() + candidate.cpp() + solver_main(schema)),
-                    None,
-                    probes,
-                )
-            infeasible = NoSchedule("layered recurrence exceeds production limits")
+    candidate = getattr(args, "layered", None)
+    if candidate:
+        plan = candidate.plan(schema)
+        if plan.fits(args) and plan.live_cells < 2**31:
+            from frontier import Frontier, observe_projection
+
+            info = candidate.describe()
+            probes = set()
+            if isinstance(candidate, Frontier):
+                info["trace"], probes = observe_projection(candidate, schema, oracle, compile_unit, args.seed)
+            report.update(assistance_level="O1", model=info, plan=asdict(plan))
             log(
-                "recursion",
-                declined=infeasible.kind,
+                "plan",
+                schedule=plan.schedule,
                 operations=plan.operations,
+                cells=plan.live_cells,
                 bytes=plan.peak_bytes,
             )
-
-    extra = (
-        [] if schema.shifted else indexed_portfolio(schema, source, args, oracle, compile_unit, log, report)
-    )
-    report.pop("training_ranges", None)
-    windows = training_schemas(schema) if "profile" in report else (schema,)
-    for window in windows:
-        if "profile" in report:
-            report.setdefault("search_ranges", []).append(window.small)
-            log("search-ranges", ranges=window.small)
-        try:
-            with oracle.window(window):
-                if window is schema:
-                    found = attempt(search, window, oracle, args, log, extra)
-                else:
-                    found = search(window, oracle, args, log, extra)
-        except Failure as error:
-            if window is schema or error.kind not in (
-                "OracleRangeInsufficient",
-                "ProductionTooLarge",
-            ):
-                raise
-            log("widen", reason=error.kind)
-            continue
-        if found:
-            if "profile" in report:
-                report["training_ranges"] = window.small
-            break
-    if found:
-        model, plan, seen = found
-        report.update(model=model.describe(), plan=asdict(plan))
-        if isinstance(model, Kernel):
-            return model.source, model, seen
-        local = obligations(model, plan)
-        if local:
-            report["local_checks"] = local
-            report["evidence"]["proof_scope"].append("local IR rewrite obligations only")
-        if getattr(model, "discovery", None):
-            before = model.discovery["before_normalization"]
-            try:
-                pairs = check_control(before, asdict(model.machine))
-            except ValueError as error:
-                raise Failure("CertificateRejected", str(error)) from error
-            report.setdefault("local_checks", []).append(
-                {
-                    "rule": "preserve acceptance and cost under control normalization",
-                    "result": "equivalent",
-                    "reachable_pairs": pairs,
-                    "scope": "finite control IR only",
-                }
+            return (
+                formatted(schema.header() + candidate.cpp() + solver_main(schema)),
+                None,
+                probes,
             )
-            report["evidence"]["proof_scope"].append("control normalization on all decision words only")
-        return (
-            formatted(schema.header() + model.cpp(plan) + solver_main(schema)),
-            model,
-            seen,
+        log(
+            "recursion",
+            declined="ProductionTooLarge",
+            operations=plan.operations,
+            bytes=plan.peak_bytes,
         )
+        raise NoSchedule("layered recurrence exceeds production limits")
 
+
+def check_rewrites(model, plan, report, path=()):
+    if isinstance(model, Sum):
+        for i, (child, child_plan) in enumerate(model.children, 1):
+            check_rewrites(child, child_plan, report, (*path, i))
+        return
+    local = obligations(model, plan)
+    if local:
+        report.setdefault("local_checks", []).extend(
+            dict(check, part=path) if path else check for check in local
+        )
+        scope = "local IR rewrite obligations only"
+        if scope not in report["evidence"]["proof_scope"]:
+            report["evidence"]["proof_scope"].append(scope)
+    if getattr(model, "discovery", None):
+        before = model.discovery["before_normalization"]
+        try:
+            pairs = check_control(before, asdict(model.machine))
+        except ValueError as error:
+            raise Failure("CertificateRejected", str(error)) from error
+        report.setdefault("local_checks", []).append(
+            {
+                "rule": "preserve acceptance and cost under control normalization",
+                "result": "equivalent",
+                "reachable_pairs": pairs,
+                "scope": "finite control IR only",
+                **({"part": path} if path else {}),
+            }
+        )
+        report["evidence"]["proof_scope"].append("control normalization on all decision words only")
+
+
+def emit(schema, result, report):
+    model, plan, seen = result
+    report.update(model=model.describe(), plan=asdict(plan))
+    topology = report["model"].get("topology")
+    if topology in ("choice", "guarded-flow"):
+        report["assistance_level"] = "O1"
+        report["local_checks"] = [
+            {"rule": c, "scope": f"{topology} IR only", "result": "checked"} for c in model.checks
+        ]
+        report["evidence"]["proof_scope"].append(f"local {topology} transformations only")
+    if isinstance(model, Kernel):
+        return model.source, model, seen
+    check_rewrites(model, plan, report)
+    return (
+        formatted(schema.header() + model.cpp(plan) + solver_main(schema)),
+        model,
+        seen,
+    )
+
+
+def native(schema, source, oracle, args, log, compile_unit, report, infeasible):
     adapter = scalar_adapter(schema, source, args)
     if adapter is None:
         if infeasible:
@@ -298,7 +261,13 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
     engine = compile_unit(adapter, "derive")
     env = dict(os.environ, NAIVE2DP_CLANG_FORMAT=toolchain()[1], NAIVE2DP_EXPLAIN="1")
     cpp, diagnostic = execute(
-        [engine], "", oracle.budget.remaining(), args.memory, "Derivation", 16 << 20, env
+        [engine],
+        "",
+        oracle.budget.remaining(),
+        args.memory,
+        "Derivation",
+        16 << 20,
+        env,
     )
     if not cpp.startswith("// naive2dp:"):
         if infeasible:
@@ -327,3 +296,83 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report):
             observed.add(schema.encode({n: len(values), key: values}))
     report["adapter_queries"] = len(observed)
     return cpp, None, observed
+
+
+def synthesize(schema, source, oracle, args, log, compile_unit, report, *, witnesses=()):
+    if schema.function == "step":
+        report.update(
+            assistance_level="O2",
+            model={
+                "topology": "dag+self-loop or finite positive-cost cycle",
+                "operators": ["decision", "chance"],
+                "storage": "long double",
+            },
+            plan={
+                "schedule": "bellman",
+                "symbolic_operations": "O((states + branches) log states + policy iterations × (states³ + branches))",
+            },
+        )
+        return formatted(step_source(schema, source, False)), None, set()
+    infeasible = None
+
+    def attempt(infer, *params, **options):
+        nonlocal infeasible
+        try:
+            return infer(*params, **options)
+        except NoSchedule as error:
+            log("infeasible", stage_name=infer.__name__, reason=str(error))
+            infeasible = error
+            return None
+
+    # Source-level transformations cannot use projected oracle replies.
+    # After a refutation, work from the observed answers instead.
+    if not witnesses and (args.analyze or getattr(args, "recursion", None) or getattr(args, "layered", None)):
+        candidate = attempt(
+            from_source,
+            schema,
+            source,
+            oracle,
+            args,
+            log,
+            compile_unit,
+            report,
+            attempt,
+        )
+        if candidate:
+            return candidate
+
+    extra = (
+        [] if schema.shifted else indexed_portfolio(schema, source, args, oracle, compile_unit, log, report)
+    )
+    report.pop("training_ranges", None)
+    windows = training_schemas(schema) if "profile" in report and not witnesses else (schema,)
+    for window in windows:
+        if "profile" in report:
+            report.setdefault("search_ranges", []).append(window.small)
+            log("search-ranges", ranges=window.small)
+        try:
+            with oracle.window(window):
+                found = attempt(
+                    search,
+                    window,
+                    oracle,
+                    args,
+                    log,
+                    extra,
+                    trace=report.setdefault("search_flow", []),
+                    witnesses=witnesses,
+                )
+        except Failure as error:
+            if window is schema or error.kind not in (
+                "OracleRangeInsufficient",
+                "ProductionTooLarge",
+            ):
+                raise
+            log("widen", reason=error.kind)
+            continue
+        if found:
+            if "profile" in report:
+                report["training_ranges"] = window.small
+            return emit(schema, found, report)
+
+    return native(schema, source, oracle, args, log, compile_unit, report, infeasible)

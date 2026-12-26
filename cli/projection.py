@@ -6,6 +6,7 @@ from math import gcd, prod
 
 from conflicts import Relation
 from indexed import Plan
+from quotient import Axis, bounded_cells, bounded_indices
 from subset import Layout, Objective
 
 # A term multiplies a sum of selected entries by a global scalar. The
@@ -93,12 +94,14 @@ class Projected:
     equations: tuple[Equation, ...]
     objective: Objective
     spacing: Relation | None = None
+    bounds: tuple[Axis, ...] = ()
+    include_empty: bool = False
 
     def describe(self):
         return {
             "learner": "subset-projection",
             "topology": "scan",
-            "nonempty": True,
+            "nonempty": not self.include_empty,
             "axes": [
                 {"step": formula(self.layout, eq), "target": formula(self.layout, eq, True)}
                 for eq in self.equations
@@ -111,12 +114,13 @@ class Projected:
         objv = self.objective
         axes = [coordinates(self.layout, eq, obj) for eq in self.equations]
         target = tuple(t for _, t in axes)
+        limits = [a.limit(obj, obj[self.layout.length]) for a in self.bounds]
         dp = {}
         order = range(obj[self.layout.length])
         if self.spacing:
             order = sorted(order, key=lambda i: self.spacing.key.value(obj, i))
         for i in order:
-            d = tuple(delta[i] for delta, _ in axes)
+            d = tuple(delta[i] for delta, _ in axes) + tuple(a.column.value(obj, i) for a in self.bounds)
             weight = objv.weight(obj, i)
             after = dp.copy()
             v = self.spacing.key.value(obj, i) if self.spacing else None
@@ -128,9 +132,14 @@ class Projected:
                 updated = value + weight if objv.optimize else value
                 after[dest] = objv.merge(after.get(dest), updated)
             dp = after
+        if self.include_empty:
+            key = (0,) * (len(axes) + len(self.bounds)), None
+            dp[key] = objv.merge(dp.get(key), int(not objv.optimize))
         answer = None
         for (key, _), value in dp.items():
-            if key == target:
+            if key[: len(axes)] == target and all(
+                a.accepts(v, limit) for a, v, limit in zip(self.bounds, key[len(axes) :], limits, strict=True)
+            ):
                 answer = objv.merge(answer, value)
         return objv.missing if answer is None else answer
 
@@ -139,8 +148,23 @@ class Projected:
         widths = [width_bound(schema, self.layout, eq) for eq in self.equations]
         if None in widths or n >= 2**31 or not self.objective.safe(schema, n):
             return
+        reduced = bounded_cells(self.bounds, schema, n)
+        if reduced is None:
+            return
         k = len(widths)
-        cells = prod(widths)
+        cells = prod(widths) * reduced
+        if self.bounds:
+            if self.spacing and (not self.spacing.safe(schema) or self.spacing.relation not in ("<", "<=")):
+                return
+            live = (n + 1 if self.spacing else 2) * cells + 2 * n
+            if live < 2**60:
+                work = (n + 1) * cells * (3 + 4 * len(self.bounds)) + 4 * k * n
+                if self.spacing:
+                    work += n * (n.bit_length() + 2)
+                yield Plan(
+                    "subset-product", "O(N (product of widths × axes + log(N+1)))", work, live, 8 * live
+                )
+            return
         if self.spacing:
             live = cells * (n + 1) + 2 * n
             if live < 2**61 and self.spacing.safe(schema):
@@ -157,7 +181,7 @@ class Projected:
             yield Plan(
                 "projected-scan", "O(N (K + product of widths))", n * (2 * cells + 4 * k), live, 8 * live
             )
-        if k == 1 and n <= 42:
+        if k == 1 and n <= 42 and not self.include_empty:
             yield halves_plan(n)
 
     def cpp(self, plan):
@@ -166,10 +190,13 @@ class Projected:
         o = self.objective
         code = f"""Answer solve(const Input& x){{
             const int n=x.{self.layout.length};
+        """
+        if self.equations:
+            code += """
             // 選んだ要素の和を等式ごとに一つの添字へ射影する。
             vector<long long> shift(n);
             long long width=1,zero=0,goal=0;
-        """
+            """
         for eq in self.equations:
             code += f"""{{
                 auto step=[&](int i)->long long{{return {formula(self.layout, eq)};}};
@@ -190,60 +217,83 @@ class Projected:
                 width*=hi-lo+1;
             }}
             """
+        stride, zero, goal = ("width", "zero", "goal") if self.equations else ("1LL", "0", "0")
+        setup, cells, transition, accepted = bounded_indices(self.bounds, stride)
+        if self.bounds:
+            code += "\n// 和は判定に必要な範囲や余りにまとめる。\n"
+        code += setup + f"const long long cells={cells};"
         if self.spacing:
-            return code + self.spaced_tail()
-        updated = "dp[j]+weight" if o.optimize else "dp[j]"
-        return (
-            code
-            + f"""
-            // 空集合を除くため、各要素を最初に選ぶ場合も別に加える。
-            vector<long long> dp(width,{o.missing});
-            for(int i=0;i<n;++i){{
-                auto next=dp;
-                const long long weight={o.cpp_weight()};
-                {o.cpp_merge("next[zero+shift[i]]", "weight")}
-                for(long long j=0;j<width;++j){{
-                    if(dp[j]=={o.missing}) continue;
-                    auto& value=next[j+shift[i]];
-                    {o.cpp_merge("value", updated)}
-                }}
-                dp.swap(next);
-            }}
-            return dp[goal];
-        }}"""
-        )
-
-    def spaced_tail(self):
-        rule = self.spacing
-        o = self.objective
-        move = ">=" if rule.relation == "<" else ">"
-        updated = "prior[j]+weight" if o.optimize else "prior[j]"
-        return f"""
+            rule = self.spacing
+            move = ">=" if rule.relation == "<" else ">"
+            code += f"""
             // 値の順に並べ、今回の要素と両立する接頭辞を探す。
             const long long gap={rule.cpp_gap()};
             vector<int> order(n);
             iota(order.begin(),order.end(),0);
             auto key=[&](int i)->long long{{return {rule.key.cpp()};}};
             sort(order.begin(),order.end(),[&](int a,int b){{return key(a)<key(b);}});
-            vector<long long> dp((n+1)*width,{o.missing});
             int left=0;
+            vector<long long> dp((n+1LL)*cells,{o.missing});
+            """
+            loop = f"""
             for(int t=0;t<n;++t){{
                 int i=order[t];
                 while(left<t&&key(i)-key(order[left]){move}gap)++left;
                 // 飛ばす場合は直前の行、選ぶ場合は両立する接頭辞の行を参照する。
-                auto next=dp.begin()+(t+1)*width;
-                copy_n(dp.begin()+t*width,width,next);
-                auto prior=dp.begin()+left*width;
-                const long long weight={o.cpp_weight()};
-                {o.cpp_merge("next[zero+shift[i]]", "weight")}
-                for(long long j=0;j<width;++j){{
-                    if(prior[j]=={o.missing})continue;
-                    auto& value=next[j+shift[i]];
-                    {o.cpp_merge("value", updated)}
-                }}
+                auto next=dp.begin()+(t+1LL)*cells;
+                copy_n(dp.begin()+t*cells,cells,next);
+                auto prior=dp.begin()+left*cells;
+            """
+            last = "dp.begin()+n*cells"
+        else:
+            code += f"vector<long long> dp(cells,{o.missing}),next(cells);"
+            loop = """
+            for(int i=0;i<n;++i){
+                // 選ばない場合の値を引き継ぐ。
+                next=dp;
+                auto prior=dp.begin();
+            """
+            last = "dp.begin()"
+        unit = str(int(not o.optimize)) + "LL"
+        if self.include_empty:
+            code += f"dp[{zero}]={unit};"
+        code += loop
+        if o.optimize:
+            code += f"const long long weight={o.cpp_weight()};"
+        start = ""
+        if not self.include_empty:
+            start = f"""
+                // 空集合は表に残さず、今回初めて選ぶ場合をここで加える。
+                if(j=={zero}){{{o.cpp_merge("source", unit)}}}
+            """
+        signed = "j%width+shift[i]" if self.bounds else "j+shift[i]"
+        if not self.equations:
+            signed = "0"
+        return (
+            code
+            + f"""
+            // 同じ要素を選ぶ遷移で、全ての添字を同時に更新する。
+            for(long long j=0;j<cells;++j){{
+                long long source=prior[j];
+                {start}
+                if(source=={o.missing})continue;
+                long long destination={signed};
+                {transition}
+                auto& value=next[destination];
+                {o.cpp_merge("value", "source+weight" if o.optimize else "source")}
             }}
-            return dp[n*width+goal];
+            {"" if self.spacing else "dp.swap(next);"}
+        }}
+        // 全ての条件が成立する状態を集計する。
+        auto last={last};
+        long long answer={o.missing};
+        for(long long j={goal};j<cells;j+={stride}){{
+            if(last[j]=={o.missing}||!({accepted}))continue;
+            {o.cpp_merge("answer", "last[j]")}
+        }}
+        return answer;
         }}"""
+        )
 
     def cpp_halves(self, prefix=False):
         o = self.objective

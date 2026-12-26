@@ -48,6 +48,22 @@ def solve_mod(rows, mod):
     return back_substitute(pivots, mod) if len(pivots) == width else None
 
 
+def extend_basis(pivots, features, target=0):
+    """Return True for a new pivot, False for a redundant row, None on conflict."""
+    row = [*features, target]
+    for i, prior in sorted(pivots.items()):
+        if row[i]:
+            row = [a * prior[i] - b * row[i] for a, b in zip(row, prior, strict=True)]
+    j = next((i for i in range(len(features)) if row[i]), None)
+    if j is None:
+        return None if row[-1] else False
+    # Keep fraction-free elimination from repeatedly squaring row contents.
+    if abs(row[j]) >= 1 << 64 and (scale := gcd(*row)) > 1:
+        row = [v // scale for v in row]
+    pivots[j] = row
+    return True
+
+
 def fit_integer(rows, *, unique=False):
     """Exact echelon reduction, preferring earlier features on ties."""
     pivots = {}
@@ -56,19 +72,8 @@ def fit_integer(rows, *, unique=False):
         if width is None:
             width = len(features)
         assert width == len(features)
-        row = [*features, target]
-        for i, prior in sorted(pivots.items()):
-            if row[i]:
-                row = [a * prior[i] - b * row[i] for a, b in zip(row, prior, strict=True)]
-        j = next((i for i in range(width) if row[i]), None)
-        if j is None:
-            if row[-1]:
-                return None
-        else:
-            # Keep fraction-free elimination from repeatedly squaring row contents.
-            if abs(row[j]) >= 1 << 64 and (scale := gcd(*row)) > 1:
-                row = [v // scale for v in row]
-            pivots[j] = row
+        if extend_basis(pivots, features, target) is None:
+            return None
     if not pivots or (unique and len(pivots) < width):
         return None
     weights = [0] * width

@@ -17,14 +17,15 @@ cmake -S . -B build -DCMAKE_CXX_COMPILER=g++-15
 
 `doctor` は C++23 のヘッダ、Boost、AC Library を使うプログラムがコンパイルできるか、フォーマッタが設定を読めるかを確認します。すでに取得済みのリポジトリで AC Library がない場合は `git submodule update --init third_party/ac-library` を実行してください。
 
-標準の入力記法は Python の標準ライブラリで処理できます。インデント形式の YAML には PyYAML、遷移コストの推定と一部の式の検査には Z3 を追加します。
+標準の入力記法は Python の標準ライブラリで処理できます。インデント形式の YAML には PyYAML、遷移コストの推定と状態をまとめる条件の検査には Z3 を追加します。ビット全探索・DFS・順列列挙を構文から読み取るには、さらに Tree-sitter と C++ の文法を使います。
 
 ```sh
 python3 -m venv build/cli-env
-build/cli-env/bin/python -m pip install PyYAML z3-solver
+build/cli-env/bin/python -m pip install PyYAML z3-solver tree-sitter tree-sitter-cpp
+./n2dp doctor
 ```
 
-他の仮想環境を有効化していないとき、`n2dp` はこの環境を自動で使います。
+他の仮想環境を有効化していないとき、`n2dp` はこの環境を自動で使います。`doctor` の「全探索の構文解析」は C++ の構文解析器を起動できるかを示します。解析器を導入していない環境でも、愚直解の実行結果から規則を探せます。
 
 ## 同梱の愚直解で動作を確認する
 

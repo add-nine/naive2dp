@@ -1,7 +1,6 @@
 """Finite quotients of nonnegative sums, with learned branch multiplicities."""
 
 from dataclasses import asdict, dataclass
-from math import prod
 
 from indexed import Algebra, Column, Plan
 from subset import Objective
@@ -58,6 +57,52 @@ class Axis:
         return "x." + self.bound if isinstance(self.bound, str) else str(self.bound) + "LL"
 
 
+def bounded_cells(axes, schema, n):
+    """Bound each reduced coordinate, including its sum before reduction."""
+    cells = 1
+    for axis in axes:
+        bound = axis.maximum(schema, n)
+        if isinstance(axis.bound, FractionBound) and (
+            axis.bound.numerator * n * axis.column.maximum + axis.bound.bias >= 2**63
+        ):
+            return None
+        if axis.column.minimum < 0 or bound + axis.column.maximum >= 2**63:
+            return None
+        residue = axis.test.startswith("%")
+        if residue and (schema.fields[axis.bound]["min"] if isinstance(axis.bound, str) else bound) <= 0:
+            return None
+        cells *= bound if residue else bound + 1
+    return cells if cells < 2**60 else None
+
+
+def bounded_indices(axes, stride="1LL"):
+    """Append mixed-radix coordinates after the faster varying signed axes."""
+    setup = ""
+    checks, transition = [], ""
+    for i, a in enumerate(axes):
+        limit = f"bound{i}"
+        width = f"width{i}"
+        value = f"(j/{stride}%{width})"
+        setup += f"""
+        const long long {limit}={a.cpp_target()};
+        const long long {width}={limit}{"" if a.test.startswith("%") else "+1"};
+        """
+        transition += f"long long t{i}={value}+{a.column.cpp()};\n"
+        if a.test.startswith("%"):
+            transition += f"t{i}%={limit};"
+            checks.append(value + ("!=0" if a.test == "%!=" else "==0"))
+        else:
+            if a.test == ">=":
+                transition += f"t{i}=min(t{i},{limit});"
+            else:
+                transition += f"if(t{i}>{limit})continue;"
+            if a.test != "<=":
+                checks.append(value + "==" + limit)
+        transition += f"destination+=t{i}*{stride};\n"
+        stride = f"({stride}*{width})"
+    return setup, stride, transition, "&&".join(checks) or "true"
+
+
 @dataclass(frozen=True)
 class Quotient:
     length: str
@@ -110,22 +155,15 @@ class Quotient:
             and (self.skip + self.take) ** n >= 1 << (31 if schema.kind == "int" else 63)
         ):
             return
-        bounds = [a.maximum(schema, n) for a in self.axes]
-        for a, b in zip(self.axes, bounds, strict=True):
-            if isinstance(a.bound, FractionBound) and (
-                a.bound.numerator * n * a.column.maximum + a.bound.bias >= 2**63
-            ):
-                return
-            if b + a.column.maximum >= 2**63:
-                return
-        cells = prod(b + (not a.test.startswith("%")) for a, b in zip(self.axes, bounds, strict=True))
-        if cells >= 2**60:
+        cells = bounded_cells(self.axes, schema, n)
+        if cells is None:
             return
         if len(self.axes) == 1 and self.axes[0].test == ">=" and o.algebra == Algebra.MIN:
             # Saturated states need not extend when all costs are nonnegative.
+            goal = self.axes[0].maximum(schema, n)
             step = self.axes[0].column.maximum
-            growing = min(n, (bounds[0] + step - 1) // step) if step else n
-            updates = growing + step * growing * (growing - 1) // 2 + (n - growing) * bounds[0]
+            growing = min(n, (goal + step - 1) // step) if step else n
+            updates = growing + step * growing * (growing - 1) // 2 + (n - growing) * goal
             yield Plan("saturated-min", "O(N (K+1))", updates + cells + n, cells, 8 * cells)
         yield Plan(
             "quotient-scan",
@@ -168,29 +206,8 @@ class Quotient:
                 return {"max(0LL,dp[goal])" if self.fallback == 0 else "dp[goal]"};
             }}"""
             )
-        stride = "1LL"
-        checks, transition = [], ""
-        for i, a in enumerate(self.axes):
-            limit = f"bound{i}"
-            width = f"width{i}"
-            value = f"(j/{stride}%{width})"
-            code += f"""
-            const long long {limit}={a.cpp_target()};
-            const long long {width}={limit}{"" if a.test.startswith("%") else "+1"};
-            """
-            transition += f"long long t{i}={value}+{a.column.cpp()};\n"
-            if a.test.startswith("%"):
-                transition += f"t{i}%={limit};"
-                checks.append(value + ("!=0" if a.test == "%!=" else "==0"))
-            else:
-                if a.test == ">=":
-                    transition += f"t{i}=min(t{i},{limit});"
-                else:
-                    transition += f"if(t{i}>{limit})continue;"
-                if a.test != "<=":
-                    checks.append(value + "==" + limit)
-            transition += f"destination+=t{i}*{stride};\n"
-            stride = f"({stride}*{width})"
+        setup, stride, transition, accepted = bounded_indices(self.axes)
+        code += setup
         leave = "dp[j]" if self.skip == 1 else f"dp[j]*{self.skip}LL"
         take = "dp[j]+weight" if o.optimize else ("dp[j]" if self.take == 1 else f"dp[j]*{self.take}LL")
         answer = "answer"
@@ -222,7 +239,7 @@ class Quotient:
             }}
             long long answer={o.missing};
             for(long long j=0;j<cells;++j){{
-                if(dp[j]=={o.missing}||!({"&&".join(checks) or "true"}))continue;
+                if(dp[j]=={o.missing}||!({accepted}))continue;
                 {o.cpp_merge("answer", "dp[j]")}
             }}
             return {answer};

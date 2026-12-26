@@ -108,13 +108,19 @@ def arguments():
     )
     p.add_argument("--oracle-limit", type=duration)
     p.add_argument(
-        "--fresh-oracle", action="store_true", help="問い合わせごとに愚直解の実行ファイルを起動する"
+        "--fresh-oracle",
+        action="store_true",
+        help="問い合わせごとに愚直解の実行ファイルを起動する",
     )
     p.add_argument("--solver-limit", type=duration, default=3.0)
     p.add_argument("--max-operations", type=int, default=500_000_000)
     p.add_argument("--seed", type=int, help="乱数の seed（derive は 12345、stress は 76543）")
     p.add_argument("--cases", type=int, default=40)
-    p.add_argument("--release", metavar="SHA", help="check-source で照合する Git コミットの 40 桁の ID")
+    p.add_argument(
+        "--release",
+        metavar="SHA",
+        help="check-source で照合する Git コミットの 40 桁の ID",
+    )
     p.add_argument("--allow-validated", action="store_true")
     p.add_argument("--analyze", action="store_true", help="GCC によるソース解析も使う")
     p.add_argument("--json", action="store_true", help="機械処理用の JSON で出力する")
@@ -139,7 +145,8 @@ def check_current(args, manifest):
         "stale solver: source or schema changed",
     )
     require(
-        not manifest.get("refuted_by"), "stress で反例が見つかりました。n2dp derive を再実行してください。"
+        not manifest.get("refuted_by"),
+        "stress で反例が見つかりました。n2dp derive を再実行してください。",
     )
 
 
@@ -269,7 +276,10 @@ def audit(args):
         "生成に使ったコミットを確認できないか、指定された版と一致しません。",
     )
     require(manifest["clean_release"], "生成時のツールにコミットとの差分がありました。")
-    require(generator_revision() == (args.release, True), "現在のツールと指定されたコミットが一致しません。")
+    require(
+        generator_revision() == (args.release, True),
+        "現在のツールと指定されたコミットが一致しません。",
+    )
     code = Path("solver.cpp").read_bytes()
     require(
         manifest.get("validated_sha256") == digest(code),
@@ -280,7 +290,8 @@ def audit(args):
         "提出コードに指定したコミットへのリンクがありません。",
     )
     require(
-        f"// 生成元 {REPOSITORY}".encode() in code.splitlines(), "提出コードに生成元の URL がありません。"
+        f"// 生成元 {REPOSITORY}".encode() in code.splitlines(),
+        "提出コードに生成元の URL がありません。",
     )
     return {
         "release": args.release,
@@ -379,11 +390,18 @@ class Session:
                 raise Failure("SolverInvalidOutput", str(error)) from error
             raise
 
-    def compare(self, obj, expected, reduce=True):
+    def compare(self, obj, expected, reduce=True, diagnose=None):
         self.current = obj
         actual = self.run_solver(obj)
         if self.schema.same(expected, actual):
             return
+        if diagnose is not None:
+            predicted = diagnose(obj)
+            # Outside the interpreter window, require an actual refutation
+            # and agreement of IR and executable before re-entering search.
+            if predicted is not None and self.schema.same(predicted, actual):
+                self.counterexample(obj, expected, predicted, "IRMismatch")
+                raise Failure("VerificationFailed", "IR disagrees with verification input")
         original = obj
         self.counterexample(obj, expected, actual, "SolverMismatch")
         if reduce:
@@ -408,14 +426,26 @@ class Session:
         raise Failure("VerificationFailed", "mismatch saved before reduction budget expired")
 
     def verify(self, model, seen, tests):
-        for obj, y in tests:
-            self.compare(obj, y, False)
         from support import hypotheses, probes
 
         training = self.schema
         if "training_ranges" in self.report:
             training = Schema(self.schema.data)
             training.small = self.report["training_ranges"]
+
+        def check(obj, expected, reduce=True):
+            # Some interpreters enumerate subsets. Outside the search window
+            # check the compiled submission alone and fail closed on mismatch.
+            if model is not None and training.within_small(obj):
+                actual = model.evaluate(obj)
+                if not self.schema.same(expected, actual):
+                    self.counterexample(obj, expected, actual, "IRMismatch")
+                    raise Failure("VerificationFailed", "IR disagrees with verification input")
+            diagnose = getattr(model, "bounded_evaluate", None) if not training.within_small(obj) else None
+            self.compare(obj, expected, reduce, diagnose)
+
+        for obj, y in tests:
+            check(obj, y, False)
         count = 0
         rng = random.Random(self.args.seed ^ 0xE79A530D)
         relations = list(hypotheses(training))
@@ -443,12 +473,7 @@ class Session:
             seen.add(text)
             self.current = obj
             expected = self.oracle.ask(obj, fresh=text in self.profiled)
-            # Model interpreters may enumerate subsets or partitions. Beyond
-            # their window compare the actual submission directly to the oracle.
-            if model and training.within_small(obj) and not self.schema.same(expected, model.evaluate(obj)):
-                self.counterexample(obj, expected, model.evaluate(obj), "IRMismatch")
-                raise Failure("VerificationFailed", "IR disagrees with held-out observation")
-            self.compare(obj, expected)
+            check(obj, expected)
             count += 1
             self.report["tests"]["heldout"] = count
             if count % 100 == 0:
@@ -466,7 +491,7 @@ class Session:
                 continue
             seen.add(text)
             self.current = obj
-            self.compare(obj, self.oracle.ask(obj, fresh=True))
+            check(obj, self.oracle.ask(obj, fresh=True))
             structured += 1
         self.report["tests"]["structured"] = structured
         # A previously timed boundary must not disappear when search narrows.
@@ -477,7 +502,7 @@ class Session:
                     continue
                 obj = self.schema.parse(text)
                 if self.schema.within_small(obj):
-                    self.compare(obj, self.oracle.cache[text], False)
+                    check(obj, self.oracle.cache[text], False)
                     extra += 1
             self.report["tests"]["profile"] = extra
         self.log("heldout", checked=count, seed=self.args.seed)
@@ -523,6 +548,13 @@ class Session:
             )
         args.oracle_limit = args.oracle_limit or schema.oracle.get("per_case_timeout_ms", 200) / 1000
         source = read_source(args, schema, meta)
+        if args.command == "derive":
+            from choice_source import read
+            from flow import analyze as analyze_flow
+
+            fragment = strip_header(args.source.read_text())
+            args.choice = read(schema, fragment)
+            args.flow = analyze_flow(schema, fragment, self.report.setdefault("source_flow", {}))
         if schema.function == "naive" and args.command == "derive" and (args.analyze or "&&" in source):
             from layered import detect
             from recursive_ir import analyze
@@ -551,7 +583,13 @@ class Session:
         binary_hash = digest(binary.read_bytes())
         cache_id = digest(self.identity + binary_hash)
         self.oracle = Oracle(
-            schema, binary, cache_id, self.budget, args.oracle_limit, args.memory, worker=use_worker
+            schema,
+            binary,
+            cache_id,
+            self.budget,
+            args.oracle_limit,
+            args.memory,
+            worker=use_worker,
         )
         if meta["kind"] != "yaml" and not args.no_profile and args.command != "replay":
             with self.oracle.batch():
@@ -673,7 +711,12 @@ class Session:
             if schema.within_small(obj):
                 previous[schema.encode(obj)] = (obj, self.oracle.ask(obj, fresh=True))
         self.report["tests"]["previous_failures"] = len(previous)
-        cpp = self.derive(source, tests + list(previous.values()), revision if clean else None)
+        cpp = self.derive(
+            source,
+            tests + list(previous.values()),
+            revision if clean else None,
+            [obj for obj, _ in previous.values()],
+        )
         self.budget.remaining()
         require(self.identity == project_hash(args), "source changed during derivation")
         require(
@@ -690,7 +733,8 @@ class Session:
             evidence["fixed_graphs_checked"] = len(self.oracle.certificates)
         if clean:
             require(
-                generator_revision() == (revision, True), "導出中に生成元のファイルまたは版が変わりました。"
+                generator_revision() == (revision, True),
+                "導出中に生成元のファイルまたは版が変わりました。",
             )
         self.report["solver_sha256"] = digest(cpp)
         manifest = {
@@ -714,23 +758,36 @@ class Session:
         atomic("solver.cpp", cpp)
         self.log("validated", output="solver.cpp")
 
-    def derive(self, source, tests, revision):
+    def derive(self, source, tests, revision, witnesses):
         schema, args = self.schema, self.args
         self.artifact = "candidate.cpp"
         rejected = set()
+        attempts = self.report["derivation"] = []
         while True:
             self.budget.remaining()
+            attempt = {"status": "searching", "witnesses": len(witnesses)}
+            attempts.append(attempt)
+            offset = len(self.report.get("search_flow", []))
             start = time.monotonic()
             before = self.oracle.calls
             build_start = self.report["build_seconds"]
             try:
                 with self.oracle.batch():
                     cpp, model, seen = synthesize(
-                        schema, source, self.oracle, args, self.log, self.compile, self.report
+                        schema,
+                        source,
+                        self.oracle,
+                        args,
+                        self.log,
+                        self.compile,
+                        self.report,
+                        witnesses=witnesses,
                     )
             finally:
+                attempt["tasks"] = [s["task"] for s in self.report.get("search_flow", [])[offset:]]
                 elapsed = time.monotonic() - start
                 queries = self.oracle.calls - before
+                attempt["queries"] = queries
                 self.report["search_seconds"] = self.report.get("search_seconds", 0) + elapsed
                 built = self.report["build_seconds"] - build_start
                 self.report["search_build_seconds"] = self.report.get("search_build_seconds", 0) + built
@@ -739,6 +796,7 @@ class Session:
             seen.update(self.oracle.observed)
             if digest(cpp) in rejected:
                 raise Failure("VerificationFailed", "already refuted this candidate")
+            attempt.update(status="compiling", schedule=self.report.get("plan", {}).get("schedule"))
             code = annotate(
                 cpp,
                 args.source.read_text(),
@@ -752,8 +810,10 @@ class Session:
             try:
                 # Start a separate oracle for validation. Run the unmodified
                 # submission independently on every input.
+                attempt["status"] = "checking"
                 with self.oracle.batch():
                     self.verify(model, seen, tests)
+                attempt["status"] = "validated"
                 return code
             except Failure as error:
                 if error.kind != "VerificationFailed" or model is None:
@@ -764,6 +824,9 @@ class Session:
                 if case["reason"] != "IRMismatch":
                     raise
                 obj = schema.parse(case["input"])
+                attempt.update(status="refuted", counterexample=self.report["counterexample"])
+                witnesses.append(obj)
+                self.oracle.record(obj, case["expected"])
                 tests.append((obj, case["expected"]))
                 rejected.add(digest(cpp))
                 self.report.setdefault("refinements", []).append(
@@ -782,6 +845,8 @@ class Session:
         self.budget.pause()
         self.report["status"] = error.kind if error else "OK"
         if error:
+            if attempts := self.report.get("derivation"):
+                attempts[-1]["failure"] = error.kind
             self.report["message"] = str(error)
             if (
                 self.oracle
@@ -803,7 +868,9 @@ class Session:
                 self.counterexample(obj, None, None, error.kind)
         if self.oracle:
             self.report.update(
-                queries=self.oracle.calls, cache_hits=self.oracle.hits, worker_queries=self.oracle.forks
+                queries=self.oracle.calls,
+                cache_hits=self.oracle.hits,
+                worker_queries=self.oracle.forks,
             )
         self.report["seconds"] = time.monotonic() - self.start
         self.report["synthesis_verification_seconds"] = self.budget.spent
@@ -817,12 +884,14 @@ class Session:
 
 def dispatch(args):
     if args.command == "doctor":
+        from choice_source import parser
         from process import check_tools
 
         check_tools()
         revision, clean = generator_revision()
         return {
             "compiler": compiler_version(),
+            "choice_parser": parser() is not None,
             "formatter": Path(toolchain()[1]).name,
             "revision": revision,
             "generator_clean": clean,

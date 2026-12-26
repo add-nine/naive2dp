@@ -54,6 +54,69 @@ def factorizations(columns, labels, budget, max_width=3):
                     yield subset, Readout(table)
 
 
+def conjunctions(universe, columns, conflict, budget, *, forbidden=0, max_width=3, limit=4096):
+    """Recover irredundant intersections from grouped observations.
+
+    conflict returns None if further deletions cannot work, zero for a fit,
+    or a set of bits at least one of which must be removed. Branch only on
+    factors that can repair that particular observation.
+    """
+    aliases = {}
+    for key, bits in columns.items():
+        active = bits & universe
+        if active != universe and conflict(active) is not None:
+            aliases.setdefault(active, []).append(key)
+    visited = set()
+    remaining = limit
+
+    def extend(active, chosen):
+        nonlocal remaining
+        if chosen in visited:
+            return
+        visited.add(chosen)
+        remaining -= 1
+        if remaining < 0:
+            raise Unsupported("intersection search limit")
+        budget.remaining()
+        bad = conflict(active)
+        if bad is None:
+            return
+        if not bad:
+            if not chosen:
+                return
+            # Removing any one factor must change at least one observation.
+            for drop in chosen:
+                rest = universe
+                for bits in chosen:
+                    if bits != drop:
+                        rest &= bits
+                if not conflict(rest):
+                    return
+            for keys in product(*(aliases[bits] for bits in sorted(chosen))):
+                remaining -= 1
+                if remaining < 0:
+                    raise Unsupported("ambiguous intersections")
+                yield keys
+        elif len(chosen) < max_width:
+            if rejected := active & forbidden:
+                # Prefer a witness with an inclusion-minimal set of repairs:
+                # retain each factor whenever some rejected bit survives it.
+                for bits in aliases:
+                    if kept := rejected & bits:
+                        rejected = kept
+                bad = rejected & -rejected
+            for bits in aliases:
+                if not bad & ~bits:
+                    continue
+                child = active & bits
+                # With one factor left it must resolve every outstanding conflict.
+                if len(chosen) + 1 == max_width and (child & forbidden or conflict(child) != 0):
+                    continue
+                yield from extend(child, chosen | {bits})
+
+    yield from extend(universe, frozenset())
+
+
 @dataclass(frozen=True)
 class Projection:
     field: str

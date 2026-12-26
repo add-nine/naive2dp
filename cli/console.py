@@ -22,10 +22,40 @@ COMMANDS = {
 # The schedule keys are stable identifiers in reports. Use the same description
 # for terminal output and for the calculation method in submitted C++.
 METHODS = {
+    "flow-cumulative": "累積和の反復を残量の分配に変換し、二項係数で数える方法",
+    "flow-threshold": "目標値を満たす各段の必要量を合計し、実現可能な境界を二分探索する方法",
+    "flow-assignment": "順列の後続要素から参照する履歴と使用済み集合を保つ DP",
+    "flow-ends": "交換によって重い要素から順に割り当て、左右の端を状態にする DP",
+    "flow-prefix": "遷移先が連続する範囲の和を累積和で更新する DP",
+    "flow-window": "遷移先の区間の両端を動かし、最適値の候補を両端キューで管理する DP",
+    "flow-segment": "遷移先の値をセグメント木に入れ、必要な区間の最適値を求める DP",
+    "flow-hull": "各遷移先の寄与を一次式に分け、直線の包絡線で最適値を求める DP",
+    "flow-binomial": "同じ選択結果の重複度を二項係数で求め、必要な範囲を合計する方法",
+    "flow-worklist": "更新が必要な点を両端キューに入れ、費用 0 の遷移を先に処理する 0-1 BFS",
+    "flow-power": "移動先と得点を合成し、繰り返す回数を二進法で分解する DP",
+    "flow-successor": "出現位置を二分探索し、同じ段階で最も早く到達できる位置を残す DP",
+    "flow-table": "各層で参照する値だけを添字にし、同じ状態への遷移をまとめる DP",
+    "flow-digits": "桁ごとの周期に分けて各数字の寄与を集計する方法",
+    "flow-quotients": "次に選べる範囲が同じ値をまとめ、累積和で更新する DP",
+    "flow-exchange": "操作の順序を入れ替え、実行可能な回数の範囲で最適化する方法",
+    "flow-series": "増分を生成関数に変換し、畳み込みと偶奇分離で係数を求める方法",
+    "flow-affine-opt": "排他的論理和の変化を基底にまとめ、目的値に影響するビットを上位から決める方法",
+    "flow-affine": "終端条件を満たす集合を排他的論理和の基底で逆向きに更新する DP",
+    "flow-jumps": "残る自由変数の一次式が折り返す点を走査して最適値を求める方法",
+    "flow-subsets": "集合の包含順に同じ状態への経路をまとめる DP",
+    "choice-convolution": "各選択の増分を多項式にし、畳み込みで合計の分布を求める DP",
+    "choice-bitset": "到達できる合計をビット集合にして更新する DP",
+    "choice-halves": "独立な選択を半分ずつ列挙して条件を満たす合計を探す二分探索",
+    "choice-scan": "続きの判定に必要な集計値を状態にして選択をまとめる DP",
+    "choice-set": "順列の条件を確定した時点で調べ、使用済み集合ごとに数える DP",
+    "choice-suffix": "判定に必要な接尾辞を状態にして同じ遷移を繰り返す DP",
     # 再帰・漸化式
     "rolling-recurrence": "再帰の終端から 2 層の表を交互に更新する DP",
     "live-suffix": "再帰で参照する直近の記号だけを保持する DP",
     "conserved-sum": "総和から最後の変数を復元して次元を減らす DP",
+    "additive-composition": "入力を分けて部分問題を解き、基準値からの差を加算する DP",
+    "deletion-fold": "両端を削る漸化式を同じ長さの区間の走査に変換する DP",
+    "window-extrema": "一定の長さの区間をずらして区間和の最小値や最大値を求める走査",
     "range-extremum": "境界を順に動かして区間の最大値や最小値をまとめて求める DP",
     "prefix-reduction": "累積和で区間内の遷移をまとめる DP",
     "equality-quotient": "座標の一致・不一致で状態をまとめる DP",
@@ -70,6 +100,7 @@ METHODS = {
     "quotient-scan": "和を判定に必要な範囲や余りでまとめる DP",
     "saturated-min": "目標以上の和を一つにまとめて最小費用を求める DP",
     "projected-scan": "和の等式を線形結合で表す部分和 DP",
+    "subset-product": "和や余りの条件を同じ選択で更新する部分集合 DP",
     "spaced-projection": "値の間隔を満たす接頭辞から遷移する部分和 DP",
     "sort-then-shift": "上限を決める要素を固定して組み合わせを数える部分和 DP",
     "guarded-shift": "選択前の和が上限以内のときだけ遷移する DP",
@@ -268,6 +299,16 @@ def ranges(bounds):
     return "  ".join(f"{name(k)}={a}〜{b}" for k, (a, b) in sorted(bounds.items()))
 
 
+def show_parts(model, depth=0):
+    if model.get("topology") != "additive":
+        return
+    for part in model["parts"]:
+        fields = ", ".join(part["fields"])
+        sign = {1: "（正の部分）", -1: "（負の部分）", 0: ""}[part["sign"]]
+        print("  " * depth + f"部分問題  {fields}{sign}  {method_name(part) or part['schedule']}")
+        show_parts(part["model"], depth + 1)
+
+
 def summary(r, detail=False):
     plan = r.get("plan", {})
     tests = r.get("tests", {})
@@ -283,6 +324,82 @@ def summary(r, detail=False):
             print("生成元   ", generator["repository"])
             print("生成時の版", revision)
         model = r.get("model", {})
+        if r.get("search_flow"):
+            tasks = r["search_flow"]
+            children = sum(1 for t in tasks if t["depth"])
+            print(
+                f"探索      元の問題 {len(tasks) - children} 回、部分問題 {children} 回、反例による再探索 {len(r.get('refinements', []))} 回"
+            )
+        if model.get("topology") == "guarded-flow":
+            print("状態     ", "、".join(model["state"]))
+            if path := model.get("transforms"):
+                labels = {
+                    "slack": "終了条件から外れる状態の除去",
+                    "periodic": "閾値以降を周期で集約",
+                    "saturate": "閾値以上の状態の統合",
+                    "residue": "剰余への射影",
+                    "support": "遷移可能範囲の絞り込み",
+                    "closure": "反復緩和の最短路への変換",
+                    "commute": "独立な操作の回数への集約",
+                    "prefix": "累積和の差分",
+                    "reflect": "境界を越える経路を反射して除外",
+                    "symmetry": "対称な割り当ての集約",
+                    "binomial": "二項係数による集計",
+                    "linear": "線形式への射影",
+                    "dual": "目的値と添字の交換",
+                    "dominance": "支配された状態の除去",
+                    "index": "周期的な条件の逆引き",
+                    "power": "遷移の反復合成",
+                }
+                print("変換     ", " → ".join(labels.get(step, step) for step in path))
+            if model.get("after_projection"):
+                print(
+                    "集約     ",
+                    len(model["live"]) - 1,
+                    "変数を",
+                    len(model["projection"]),
+                    "個の線形式で保持",
+                )
+        if model.get("topology") == "choice":
+            print(
+                "元の探索 ",
+                {
+                    "permutation": "順列の列挙",
+                    "binary": "位置ごとの二択",
+                    "word": "文字列の列挙",
+                }[model["enumeration"]],
+            )
+            if model["enumeration"] == "permutation":
+                print("状態      使用済み集合（N! 通りの順列を 2^N 個の集合に集約）")
+            if model["enumeration"] == "word":
+                print(
+                    "状態      禁止語の先頭と一致する最長の接尾辞（最大",
+                    model["history_depth"],
+                    "文字）",
+                )
+            if len(model["summaries"]) > 1:
+                print("分解      互いに依存しない選択ごとに判定")
+            for scan in model["summaries"]:
+                if scan["order"]:
+                    key, rev = scan["order"]
+                    print("処理順   ", key, "の降順" if rev else "の昇順")
+                if scan["split"]:
+                    print("分割      最後に選ぶ個数を固定")
+                labels = {
+                    "first": "最初の選択",
+                    "previous": "直前の選択",
+                    "sum": "合計",
+                    "minimum": "最小値",
+                    "maximum": "最大値",
+                    "residue": "余り",
+                    "cardinality": "選択数",
+                }
+                print(
+                    "状態     ",
+                    " × ".join(f"{labels[a['kind']]}[{a['low']}〜{a['high']}]" for a in scan["axes"])
+                    or "単一状態",
+                )
+        show_parts(model)
         if model.get("topology") == "layered-recurrence":
             print("依存順   ", model["rank"])
             for axis in model["state"]:
@@ -309,6 +426,7 @@ def result(args, r):
         print("作成しました  " + "  ".join(r["created"]))
     elif command == "doctor":
         print(r["compiler"])
+        print("全探索の構文解析  " + ("利用可能" if r.get("choice_parser") else "未導入（任意）"))
         print(f"{r['formatter']}  /  {r['platform']}  /  AC Library・Boost 確認済み")
         if r["generator_clean"]:
             print("ツールの版", r["revision"])

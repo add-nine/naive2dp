@@ -26,7 +26,7 @@ from graphs import graph_models
 from grouped_choices import infer_differences
 from history import infer_histories, matches_observations
 from identify import observations
-from indexed import NoSchedule, grammar, layouts
+from indexed import grammar, layouts
 from interleave import infer_interleave
 from interval_split import infer_pairs_split, infer_split
 from label_inference import infer_labels
@@ -48,11 +48,13 @@ from overlap import infer_overlap
 from overlap import layout as overlap_layout
 from packing_inference import infer_packing
 from partitions import infer_partitions
+from planner import Planner, choose
 from products import products
 from ranked import extensions, infer_ranks
 from recurrence import infer_triangle
 from reductions import reductions
 from registers import infer_registers
+from relations import infer_deletions
 from renewal import infer_renewal, infer_strides
 from reroot import infer_reroot, probe_contexts
 from resource_vectors import infer_resources
@@ -71,6 +73,9 @@ from tree_factors import infer_factors
 from vector_series import infer_vector_series
 from walks import infer_walks
 from weighted_history import infer_weighted
+from window_fold import infer_windows
+
+__all__ = ["choose", "search"]
 
 DISCOVERY = (
     infer_cuts,
@@ -88,6 +93,8 @@ DISCOVERY = (
     infer_marginals,
     infer_resources,
     infer_packing,
+    infer_deletions,
+    infer_windows,
 )
 
 # Try cheaper one-dimensional scans before higher-dimensional range queries
@@ -134,65 +141,69 @@ def training(schema, rng, hints):
                                 yield changed
 
 
-def search(schema, oracle, args, log, extra):
-    """Stop at the first family with a feasible production plan."""
-    seen = set()
-    rejected = False
-    for candidates in candidate_groups(schema, oracle, args, log, extra, seen):
-        if not candidates:
-            continue
-        result = choose(schema, candidates, args, log, seen)
-        if result:
-            return result
-        rejected = True
-    if rejected:
-        raise NoSchedule("no consistent schedule within operation, numeric and memory bounds")
-    return None
+def search(schema, oracle, args, log, extra, *, trace=None, witnesses=()):
+    return Planner(args, log, rounds, trace if trace is not None else []).solve(
+        schema, oracle, extra, witnesses=witnesses
+    )
 
 
-def candidate_groups(schema, oracle, args, log, extra, seen):
+def rounds(schema, oracle, args, log, extra, seen, collect):
+    """Collect competing hypotheses at one exploration cost before scheduling."""
+
     if schema.kind == "real_vector":
-        yield infer_reduction(schema, oracle, args.seed, log)
+        yield "distribution", infer_reduction(schema, oracle, args.seed, log)
         return
     if schema.exponential:
         return
     if schema.kind == "string" and not schema.witness:
-        yield infer_ordered(schema, oracle, args.seed, log)
+        yield "ordering", infer_ordered(schema, oracle, args.seed, log)
         return
-    for infer in DISCOVERY:
-        yield infer(schema, oracle, args.seed, log)
+
+    ir = getattr(args, "choice", None)
+    flow = getattr(args, "flow", None)
+    if ir or flow:
+        from choice_state import candidates as lift_choices
+        from flow import propose
+
+        symbolic = lift_choices(ir, schema, oracle, args, log)
+        if flow:
+            symbolic.extend(propose(flow, schema, oracle, args, log))
+        yield "relations", [*symbolic, *collect(DISCOVERY)]
+    else:
+        yield "relations", collect(DISCOVERY)
     probe_contexts(schema, oracle)
-    # Probe differences before the more expensive subset and control searches.
-    for infer in (infer_components, infer_differences):
-        yield infer(schema, oracle, args.seed, log)
+    yield "differences", collect((infer_components, infer_differences))
     if not schema.shifted:
-        for infer in (
-            infer_factors,
-            infer_chains,
-            infer_paths,
-            infer_frequencies,
-            infer_moments,
-            infer_interleave,
-            infer_partitions,
-            infer_pairs_split,
-            infer_split,
-        ):
-            yield infer(schema, oracle, args.seed, log)
+        yield (
+            "structure",
+            collect(
+                (
+                    infer_factors,
+                    infer_chains,
+                    infer_paths,
+                    infer_frequencies,
+                    infer_moments,
+                    infer_interleave,
+                    infer_partitions,
+                    infer_pairs_split,
+                    infer_split,
+                )
+            ),
+        )
     yield from search_base(schema, oracle, args, log, extra, seen)
-    for infer in DEFERRED_DISCOVERY:
-        yield infer(schema, oracle, args.seed, log)
-    yield infer_local(schema, oracle, log)
+    yield "projected", collect(DEFERRED_DISCOVERY)
+    yield "local", infer_local(schema, oracle, log)
     if schema.shifted:
         return
-    yield infer_sequence(schema, oracle, log)
-    for infer in (infer_dictionary, infer_local_edits):
-        yield infer(schema, oracle, args.seed, log)
-    yield infer_reroot(schema, oracle, log)
+    yield "recurrence", infer_sequence(schema, oracle, log)
+    yield "edits", collect((infer_dictionary, infer_local_edits))
+    yield "tree", infer_reroot(schema, oracle, log)
     if schema.domain.constraints:
         return
-    # Probing the product is more expensive than testing an existing single scan.
-    for infer in (infer_parallel, infer_digits):
-        yield infer(schema, oracle, log)
+    yield (
+        "product",
+        [*infer_parallel(schema, oracle, log), *infer_digits(schema, oracle, log)],
+    )
 
 
 def search_base(schema, oracle, args, log, extra, seen):
@@ -211,8 +222,14 @@ def search_base(schema, oracle, args, log, extra, seen):
     if schema.shifted:
         families = (neighborhoods, distances)
     if not schema.shifted and not schema.domain.constraints:
-        for infer in (infer_triangle, infer_blocks, infer_renewal, infer_walks, infer_crossing):
-            yield infer(schema, oracle, log)
+        for infer in (
+            infer_triangle,
+            infer_blocks,
+            infer_renewal,
+            infer_walks,
+            infer_crossing,
+        ):
+            yield infer.__name__, infer(schema, oracle, log)
     candidates = [model for family in families for model in family(schema)]
     candidates.extend(extra)
     base = tuple(candidates)
@@ -234,22 +251,6 @@ def search_base(schema, oracle, args, log, extra, seen):
     samples = []
     if args.hints:
         candidates.sort(key=lambda m: priority(m, args.hints), reverse=True)
-
-    def distinguish(pool):
-        log("search", tried=original, consistent=len(pool), observations=len(samples))
-        # The final validation stream uses a separate seed.
-        for trial in range(24):
-            if len(pool) <= 1:
-                break
-            obj = schema.draw(rng, trial + 3, size=1 + trial % 9)
-            outputs = [model.evaluate(obj) for model in pool]
-            if all(schema.same(outputs[0], x) for x in outputs[1:]):
-                continue
-            seen.add(schema.encode(obj))
-            expected = oracle.ask(obj)
-            samples.append((obj, expected))
-            pool = [m for m, y in zip(pool, outputs, strict=True) if schema.same(expected, y)]
-        return pool
 
     def probes():
         # Reuse earlier answers without consulting unseen entries of the disk cache.
@@ -278,16 +279,22 @@ def search_base(schema, oracle, args, log, extra, seen):
         if schema.shifted and not candidates:
             return
     if candidates:
-        yield distinguish(candidates)
+        log(
+            "search",
+            tried=original,
+            consistent=len(candidates),
+            observations=len(samples),
+        )
+        yield "grammar", candidates
     if schema.shifted:
         return
     if pool := infer_support(schema, oracle, relations, log):
-        yield distinguish(pool)
+        yield "constraints", pool
     if pool := infer_overlap(schema, oracle, args.seed, log):
-        yield distinguish(pool)
+        yield "constraints", pool
     for pool in subset_groups(schema, oracle, samples, args.seed, args.hints, log):
         if pool:
-            yield distinguish(pool)
+            yield "constraints", pool
     for obj, value in observations(schema, oracle, exclude=seen):
         samples.append((obj, value))
         seen.add(schema.encode(obj))
@@ -299,38 +306,30 @@ def search_base(schema, oracle, args, log, extra, seen):
         ]
         log("smt", consistent=len(pool))
         if pool:
-            yield distinguish(pool)
+            yield "constraints", pool
     if schema.domain.constraints:
-        yield infer_envelope(schema, oracle, log)
+        yield "envelope", infer_envelope(schema, oracle, log)
         return
-    yield infer_registers(schema, oracle, samples, args.seed, log)
-    yield infer_pairs(schema, oracle)
-    yield infer_boundary(schema, oracle, samples, args.seed, log)
-    yield infer_choices(schema, oracle, samples, args.seed, log)
-    infer = infer_scores if scores else infer_histories
-    yield infer(schema, oracle, samples, args.seed, log)
-    yield infer_envelope(schema, oracle, log)
-    yield infer_weighted(schema, oracle, args.seed, log)
-    yield [m for m in transforms(schema, base) if matches_observations(schema, m, oracle)]
-    yield infer_segments(schema, oracle, log)
-
-
-def choose(schema, candidates, args, log, seen):
-    feasible = []
-    for model in candidates:
-        for plan in model.plans(schema):
-            if plan.fits(args):
-                feasible.append((model, plan))
-    if not feasible:
-        log("infeasible", candidates=len(candidates))
-        return None
-    model, plan = min(feasible, key=lambda pair: (pair[1].operations, pair[1].peak_bytes))
-    log(
-        "plan",
-        schedule=plan.schedule,
-        alternatives=sorted({p.schedule for _, p in feasible}),
-        operations=plan.operations,
-        cells=plan.live_cells,
-        bytes=plan.peak_bytes,
+    yield (
+        "memory",
+        [
+            *infer_registers(schema, oracle, samples, args.seed, log),
+            *infer_pairs(schema, oracle),
+            *infer_boundary(schema, oracle, samples, args.seed, log),
+            *infer_choices(schema, oracle, samples, args.seed, log),
+        ],
     )
-    return model, plan, seen
+    infer = infer_scores if scores else infer_histories
+    yield (
+        "control",
+        [
+            *infer(schema, oracle, samples, args.seed, log),
+            *infer_envelope(schema, oracle, log),
+            *infer_weighted(schema, oracle, args.seed, log),
+        ],
+    )
+    yield (
+        "transform",
+        [m for m in transforms(schema, base) if matches_observations(schema, m, oracle)],
+    )
+    yield "segments", infer_segments(schema, oracle, log)

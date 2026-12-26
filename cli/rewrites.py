@@ -7,12 +7,15 @@ from label_path import LabelPath
 from marginals import Marginals
 from occurrence import Occurrence
 from packing import Packing
+from projection import Projected
 from quotient import Quotient
+from relations import Deletion
 from renewal import Strides
 from resource_vectors import Resources
 from selected_sum import Diagonal
 from subsequences import Predictor
 from tiles import PrefixTiles
+from window_fold import WindowFold
 
 
 def obligations(model, plan):
@@ -21,6 +24,7 @@ def obligations(model, plan):
         (
             Scan,
             Quotient,
+            Projected,
             ChainMemory,
             Occurrence,
             Strides,
@@ -32,6 +36,8 @@ def obligations(model, plan):
             Marginals,
             Resources,
             Packing,
+            WindowFold,
+            Deletion,
         ),
     ):
         return []
@@ -61,6 +67,38 @@ def obligations(model, plan):
             )
 
     w, k, s, a, b, c = z3.Ints("weight capacity index a b continuation")
+    if isinstance(model, (WindowFold, Deletion)):
+        circular = isinstance(model, WindowFold) and model.circular
+        if isinstance(model, Deletion):
+            # a and c are contributions of the two end intervals. b covers
+            # their intersection; for an extremum it occurs in both children.
+            if model.op == "sum":
+                check("subtract the intersection once", [], (a + b) + (b + c) - b == a + b + c)
+            else:
+
+                def merge(u, v):
+                    better = u < v if model.op == "min" else u > v
+                    return z3.If(better, u, v)
+
+                check(
+                    "an overlapping extremum contributes once",
+                    [],
+                    merge(merge(a, b), merge(b, c)) == merge(merge(a, b), c),
+                )
+        n, left = z3.Ints("length left")
+        right = left + k
+        incoming = z3.If(right >= n, right - n, right) if circular else right
+        check(
+            "both endpoints of a window shift are valid indices",
+            [n >= 1, 0 <= k, k <= n, 0 <= left, left < (n - 1 if circular else n - k)],
+            z3.And(left < n, 0 <= incoming, incoming < n),
+        )
+        check(
+            "a sliding update equals the next prefix difference",
+            [s == b - a],
+            s - w + c == (b + c) - (a + w),
+        )
+        return proofs
     if isinstance(model, Resources):
         if plan.hidden == 2:
             check("a larger count remains better after the same choices", [a >= b], a + s >= b + s)
@@ -308,13 +346,15 @@ def obligations(model, plan):
             )
         check("common additions preserve both extrema", [a <= b], a + c <= b + c)
         return proofs
-    if isinstance(model, Quotient):
-        for axis in model.axes:
+    if isinstance(model, (Projected, Quotient)):
+        axes = model.bounds if isinstance(model, Projected) else model.axes
+        for axis in axes:
             if axis.column.minimum < 0:
                 raise ValueError("negative input to a nonnegative sum")
             if axis.bound is None:
                 if (
-                    len(model.axes) != 1
+                    isinstance(model, Projected)
+                    or len(model.axes) != 1
                     or axis.column != model.objective.score
                     or model.objective.algebra != Algebra.MAX
                     or axis.test != "<="
