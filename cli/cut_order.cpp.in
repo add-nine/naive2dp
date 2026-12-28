@@ -1,0 +1,74 @@
+@INCLUDE
+Answer solve(const Input& x){
+    const int n=x.@ARRAY.size(),k=@BUDGET;
+    vector<int> p(n),pos(n);
+    for(int i=0;i<n;++i){
+        int v=x.@ARRAY[@INDEX]-@BASE;
+        p[i]=@RANK;
+        pos[p[i]]=i;
+    }
+    auto build=[&]()->vector<int>{
+@CHOICE
+        // 先頭の区間をそのまま残せる限界を、先頭から始まる減少部分列で調べる。
+        int split=0,limit=k;
+        if(p[0]>=k-1){
+            constexpr auto larger=[](int a,int b){return max(a,b);};
+            constexpr auto add=[](int a,int b){return a+b;};
+            constexpr auto zero=[](){return 0;};
+            atcoder::segtree<int,larger,zero> length(n);
+            vector<int> best(n);
+            for(int i=0;i<n;++i){
+                int v=p[i];
+                int prev=length.prod(v+1,n);
+                if(i && !prev)continue;
+                best[v]=prev+1;
+                if(best[v]>=k)return p;
+                length.set(v,best[v]);
+            }
+            // 小さい値の位置を登録し、残りの区間を作れる最も右の切れ目を求める。
+            atcoder::segtree<int,add,zero> placed(n);
+            for(int v=0;v<n;++v){
+                if(best[v]){
+                    int need=k-best[v];
+                    int j=placed.min_left(n,[&](int cnt){return cnt<need;})-1;
+                    if(j>pos[v] && j>split){
+                        split=j;
+                        limit=v;
+                    }
+                }
+                placed.set(pos[v],1);
+            }
+        }
+        // 残りの区間を先頭の値が大きい順に連結する。
+        vector<int> result(p.begin(),p.begin()+split);
+        for(int v=limit-1;v>=0;--v){
+            int i=pos[v];
+            if(i<split)continue;
+            result.push_back(p[i++]);
+            while(i<n && p[i]>=limit)result.push_back(p[i++]);
+        }
+        return result;
+@CHOICE
+        // 取り出した部分の境界で必要になった切れ目だけを数える。
+        set<int> unused(p.begin(),p.end()),heads={p[0]};
+        vector<int> result;
+        int spare=k-1,last=n;
+        while(!unused.empty()){
+            bool linked=last+1<n && unused.contains(p[last+1]);
+            int v=linked?p[last+1]:n;
+            if(spare>=linked && !heads.empty())v=min(v,*heads.begin());
+            if(spare>linked)v=min(v,*unused.begin());
+            if(!linked || v!=p[last+1])spare-=linked+!heads.contains(v);
+            result.push_back(v);
+            unused.erase(v);
+            heads.erase(v);
+            last=pos[v];
+            if(last+1<n && unused.contains(p[last+1]))heads.insert(p[last+1]);
+        }
+        return result;
+@CHOICE
+    };
+    Answer ans;
+    for(int v:build())ans.push_back((@RANK)+@BASE);
+    return ans;
+}

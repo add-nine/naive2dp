@@ -1,0 +1,42 @@
+#include <atcoder/string>
+
+Answer solve(const Input& x) {
+    int n = ssize(x.@KEY@);
+    if (!n) return 0;
+    @SETUP@
+    vector<int> s(n);
+    for (int i = 0; i < n; ++i) s[i] = @ENCODE@;
+
+    // 下位ビットから順に、長さ 1, 2, ... の連続を許すかを表す。
+    constexpr int h = @H@;
+    constexpr unsigned mask[] = {@TABLE@};
+    auto ways = [&](int v, int t) {
+        int count = popcount(mask[v] & ((1u << min(t, h)) - 1));
+        // h より長い場合は、長さ h のときと同じ条件を使う。
+        if (t > h && (mask[v] >> (h - 1))) count += t - h;
+        return count;
+    };
+
+    // i から始めて条件を満たす終点の個数と、次の区間に進めなくなる位置。
+    vector<int> start(n), dp(n + 1), stop(n + 1, n);
+    for (int i = 0; i < n; ++i) start[i] = i && s[i - 1] == s[i] ? start[i - 1] : i;
+    for (int i = n - 1, r = n; i >= 0; --i) {
+        if (i + 1 < n && s[i] != s[i + 1]) r = i + 1;
+        dp[i] = ways(s[i], r - i);
+        bool full = dp[i] > ways(s[i], r - i - 1);
+        if (full) dp[i] += dp[r];
+        stop[i] = full ? stop[r] : r;
+    }
+
+    // 辞書順で直前の接尾辞と共有する接頭辞は、すでに数えている。
+    auto sa = atcoder::suffix_array(s, @UPPER@);
+    auto lcp = atcoder::lcp_array(s, sa);
+    long long ans = 0;
+    for (int k = 0; k < n; ++k) {
+        int i = sa[k], j = i + (k ? lcp[k - 1] : 0);
+        if (j >= stop[i]) continue;
+        int p = max(i, start[j]);
+        ans += dp[p] - ways(s[p], j - p);
+    }
+    return @ANSWER@;
+}

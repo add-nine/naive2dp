@@ -1,0 +1,48 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    long long n=x.$N,m=x.$M;
+    int d=x.$D;
+    vector<Mint> fact(n+m+1,1),inv(n+m+1,1);
+    for(int i=1;i<=n+m;++i)fact[i]=fact[i-1]*i;
+    inv[n+m]=fact[n+m].inv();
+    for(int i=n+m;i>0;--i)inv[i-1]=inv[i]*i;
+
+    // 各位数の原始根の寄与だけを取り出すため、メビウス関数を求める。
+    vector<int> mu(d+1);
+    mu[1]=1;
+    for(int i=1;i<=d;++i)
+        for(int j=2*i;j<=d;j+=i)mu[j]-=mu[i];
+    vector<Mint> ans(d);
+    for(int q=1;q<=d;++q)if(d%q==0){
+        // q 次原始根ではガウス二項係数を通常の二項係数と余りの部分に分けられる。
+        int r=(n+m)%q,s=n%q;
+        if(s>r)continue;
+        int total=(n+m)/q,take=n/q;
+        Mint scale=fact[total]*inv[take]*inv[total-take];
+        s=min(s,r-s);
+        vector row(s+1,vector<Mint>(q));
+        row[0][0]=1;
+        for(int i=1;i<=r;++i){
+            for(int j=min(i,s);j>0;--j){
+                for(int k=0;k<q;++k)row[j][(k+i-j)%q]+=row[j-1][k];
+            }
+        }
+        // 指数の差に対する原始根の和を、約数の和として計算する。
+        vector<Mint> sums(q),part(q);
+        for(int e=1;e<=q;++e)if(q%e==0)
+            for(int j=0;j<q;j+=e)sums[j]+=e*mu[q/e];
+        for(int i=0;i<q;++i)
+            for(int j=0;j<q;++j)part[i]+=row[s][j]*sums[(i-j+q)%q];
+        for(int k=0;k<d;++k)ans[k]+=part[k%q]*scale;
+    }
+    // 剰余の原点と刻み幅を合わせ、同じ剰余に入る項を足す。
+    int shift=(($SHIFT)%d+d)%d;
+    Answer out(d);
+    Mint unit=Mint(d).inv();
+    for(int k=0;k<d;++k){
+        int i=($STEP*k+shift)%d;
+        out[i]=(Mint(out[i])+ans[k]*unit).val();
+    }
+    return out;
+}

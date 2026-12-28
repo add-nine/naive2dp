@@ -1,0 +1,48 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<@MOD>;
+    const int n=@LENGTH;
+    const Mint k=@COLORS;
+    constexpr bool keep_equal=@EQUAL;
+    using Row=vector<Mint>;
+    // 次の文字を残すかどうかで隣接対を二種類に分ける。
+    Mint keep=keep_equal?Mint(1):k-1;
+    Mint drop=keep_equal?k-1:Mint(1);
+    vector<Row> dp(n+1,Row(n+1));
+    Row ways(n+1);
+    ways[0]=k;
+    // 短い列に戻る前の隙間を数える。添字は削除される文字数。
+    auto extend=[&](const Row& a,int m,bool bad){
+        Row out(n-m+1);
+        Mint same=0,other=0;
+        for(int i=0;i<=n-m;++i){
+            // 直前の文字から始めて同じ色に着く場合と、指定した別の色に着く場合を分ける。
+            if(keep_equal){
+                Mint prev=same;
+                same=(k-1)*other+a[i];
+                other=prev+(k-2)*other;
+                out[i]=bad?other:same;
+            }else{
+                same+=a[i];
+                out[i]=bad?Mint(0):same;
+            }
+        }
+        return out;
+    };
+    vector<Row> pre(1,Row(n));
+    pre[0][0]=1;
+    for(int i=1;i<n;++i)pre[0][i]=pre[0][i-1]*drop;
+    for(int m=1;m<=n;++m){
+        // 長さ m の各列を、次の操作で何文字減るかごとに集計する。
+        for(int r=1;r<m;++r)dp[m][r]+=ways[r]*(@COST);
+        if(m==n)break;
+        for(int r=1;r<=n-m;++r)
+            for(int j=0;j<m;++j)
+                dp[m+r][r]+=dp[m][j]*pre[j][r];
+        for(int r=m;r>0;--r)ways[r]=ways[r]*keep+ways[r-1]*drop;
+        ways[0]*=keep;
+        pre.push_back(extend(pre.back(),m+1,true));
+        for(int j=0;j<m;++j)pre[j]=extend(pre[j],m+1,false);
+    }
+    return accumulate(dp[n].begin(),dp[n].end(),Mint(0)).val();
+}

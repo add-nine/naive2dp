@@ -268,6 +268,10 @@ def infer_reduction(s, oracle, seed, log_event):
     if len(s.fields) != 2 or s.domain.constraints or s.output.get("offset"):
         return []
     n = s.output["length"]
+    if n == 2:
+        from participation import infer_thresholds
+
+        return infer_thresholds(s, oracle, log_event)
     if n not in s.lengths or s.exponential != s.output.get("power_of_two", False):
         return []
     (key,) = set(s.fields) - {n}
@@ -312,3 +316,149 @@ def infer_reduction(s, oracle, seed, log_event):
         for balanced in (True, False):
             models.append(PairReduction(key, balanced, logarithmic, (y - bias) / delta, bias))
     return identify(s, oracle, models, samples(s, seed, 36), log_event)
+
+
+@dataclass(frozen=True)
+class Excursions:
+    length: str
+    field: str
+    price: tuple
+
+    def describe(self):
+        return {
+            "topology": "walk",
+            "operator": "cancel immediate returns",
+            "objective": "min",
+            **asdict(self),
+        }
+
+    def evaluate(self, x):
+        from itertools import groupby
+
+        @lru_cache(None)
+        def solve(t):
+            return min(
+                (
+                    self.price[0] * w
+                    + self.price[1]
+                    + solve(t[: i - 1] + ((t[i - 1][0], t[i - 1][1] + w + t[i + 1][1]),) + t[i + 2 :])
+                    for i, (_, w) in enumerate(t)
+                    if i and i + 1 < len(t) and t[i - 1][0] == t[i + 1][0]
+                ),
+                default=0,
+            )
+
+        return solve(tuple((v, len(list(g))) for v, g in groupby(x[self.field])))
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+        if n >= 1 << 29 or self.price[0] * n * n + abs(self.price[1]) * n >= 1 << 59:
+            return
+        yield Plan(
+            "excursions",
+            "O(N)",
+            42 * n,
+            5 * n,
+            s.input_bytes() + 40 * n + 65536,
+            "int64",
+            (
+                "only immediate returns can be cancelled",
+                "nonnegative cost per displaced element",
+                "every cancellation removes two edges",
+            ),
+        )
+
+    def cpp(self, plan):
+        unit, fee = self.price
+        return f"""
+        Answer solve(const Input& x){{
+            const auto& a=x.{self.field};
+            int n=a.size(),runs=0;
+            if(!n)return 0;
+            // 同じ値をまとめ、往復を除いた経路を求める。
+            vector<long long> path,st;
+            auto step=[](auto& s,long long c){{
+                if(s.size()>=2&&s[s.size()-2]==c)s.pop_back();
+                else s.push_back(c);
+            }};
+            for(int i=0;i<n;++i)if(!i||a[i]!=a[i-1]){{
+                ++runs;
+                step(path,a[i]);
+            }}
+            int m=path.size();
+            vector<long long> count(m),dp(m,1LL<<60);
+            dp[0]=0;
+            long long left=0,cost=0;
+            int k=0;
+            // k は現在の経路と最終経路の共通部分の末尾。
+            // dp から各点までの距離の累積和を引き、境界を動かす差分だけを加える。
+            for(int i=0;i<n;++i){{
+                if(!i||a[i]!=a[i-1]){{
+                    step(st,a[i]);
+                    if((int)st.size()<=k)left-=count[--k];
+                    else if((int)st.size()==k+2&&k+1<m&&a[i]==path[k+1]){{
+                        left+=count[k++];
+                        dp[k]=min(dp[k],dp[k-1]+i-2*left);
+                    }}
+                }}
+                ++count[k];
+                cost+=(long long)st.size()+m-2-2*k;
+            }}
+            return {unit}LL*(dp.back()+cost)+{fee}LL*((runs-m)/2);
+        }}"""
+
+
+def infer_excursions(s, oracle, seed, log):
+    from itertools import product
+
+    from identify import identify
+
+    if (
+        s.kind != "int64"
+        or s.shifted
+        or s.missing is not None
+        or s.domain.cases
+        or len(s.fields) != 2
+        or len(s.lengths) != 1
+    ):
+        return []
+    (n,) = s.lengths
+    (a,) = s.fields.keys() - {n}
+    lo, hi = s.small_bounds(n)
+    f = s.fields[a]
+    if f.get("offset") or lo > 3 or not 6 <= hi <= 12:
+        return []
+    if f["type"] == "array" and f["element"]["type"] in ("int", "int64"):
+        lower, upper = s.small_bounds(a + "[$i]")
+        if upper - lower < 2 or any(
+            r != {"kind": "bound", "left": a + "[*]", "right": n} or lower > 1 for r in s.domain.constraints
+        ):
+            return []
+
+        def raw(p):
+            return [lower + v for v in p]
+    elif f["type"] == "string" and len(f["alphabet"]) >= 3 and not s.domain.constraints:
+
+        def raw(p):
+            return "".join(f["alphabet"][v] for v in p)
+    else:
+        return []
+
+    def x(p):
+        return {n: len(p), a: raw(p)}
+
+    if oracle.ask(x([0, 1, 2])) != 0:
+        return []
+    one = oracle.ask(x([0, 1, 0]))
+    if not one:
+        return []
+    unit = oracle.ask(x([0, 1, 1, 0])) - one
+    if unit < 0:
+        return []
+    model = Excursions(n, a, (unit, one - unit))
+    tests = [
+        x(p)
+        for p in ((2, 1, 0, 1, 2), (1, 2, 0, 2, 0, 1), (0, 1, 0, 1, 2), (2, 0, 2, 1, 2), (1, 0, 1, 0, 1, 0))
+    ]
+    tests.extend(x(p) for p in product(range(3), repeat=4))
+    return identify(s, oracle, [model], tests, log)

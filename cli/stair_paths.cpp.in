@@ -1,0 +1,74 @@
+#include <atcoder/convolution>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    constexpr int d=$D;
+    constexpr int offset[d]={$DELTA};
+    int n=x.$N;
+    auto border=[&](int i){return i+offset[i%d]+1;};
+    vector<Mint> fac(2*n+*max_element(offset,offset+d)+1,1),inv(fac.size());
+    for(int i=1;i<int(fac.size());++i)fac[i]=fac[i-1]*i;
+    inv.back()=fac.back().inv();
+    for(int i=int(fac.size())-1;i>0;--i)inv[i-1]=inv[i]*i;
+    auto ways=[&](int i,int j){
+        if(i<0 || j<0)return Mint(0);
+        return fac[i+j]*inv[i]*inv[j];
+    };
+
+    // 行ごとに最初の範囲外のマスを置く。明示された障害物と終点は別に管理する。
+    vector<Mint> edge(n);
+    for(int i=0;i<n;++i)edge[i]=ways(i,border(i));
+    set<pair<int,int>> points;
+    for(auto e:x.$POINTS){
+        int i=e.$X-1,j=e.$Y-1;
+        if(i==n-1 && j==n-1)return 0;
+        if(j<border(i))points.emplace(i,j);
+    }
+    points.emplace(n-1,n-1);
+    struct Point{int x,y;Mint count;};
+    vector<Point> a;
+    for(auto [i,j]:points)a.push_back({i,j,ways(i,j)});
+    auto solve_rows=[&](auto&& self,int l,int r,int first,int last)->void{
+        if(l+1==r){
+            Mint sum=0;
+            for(int i=first;i<last;++i){
+                a[i].count-=sum;
+                sum+=a[i].count;
+            }
+            edge[l]-=sum;
+            return;
+        }
+        int m=(l+r)/2,mid=first;
+        while(mid<last && a[mid].x<m)++mid;
+        self(self,l,m,first,mid);
+        // 最初に踏んだ障害物から先の自由な経路を引く。
+        for(int u=first;u<mid;++u){
+            auto [i,j,w]=a[u];
+            for(int t=m;t<r;++t)edge[t]-=w*ways(t-i,border(t)-j);
+            for(int v=mid;v<last;++v)a[v].count-=w*ways(a[v].x-i,a[v].y-j);
+        }
+        for(int u=mid;u<last;++u)
+            for(int i=l;i<m;++i)a[u].count-=edge[i]*ways(a[u].x-i,a[u].y-border(i));
+
+        // 境界どうしの経路数は行番号の剰余を固定すると、添字の差だけで決まる。
+        if(r-l<=64){
+            for(int i=l;i<m;++i)for(int j=m;j<r;++j)
+                edge[j]-=edge[i]*ways(j-i,border(j)-border(i));
+        }else{
+            for(int i=l;i<l+d;++i){
+                vector<Mint> left;
+                for(int h=i;h<m;h+=d)left.push_back(edge[h]);
+                for(int j=m;j<m+d;++j){
+                    int len=left.size(),cnt=(r-j+d-1)/d;
+                    vector<Mint> kernel(len+cnt-1);
+                    for(int z=1-len;z<cnt;++z)
+                        kernel[z+len-1]=ways(j-i+d*z,border(j)-border(i)+d*z);
+                    auto val=atcoder::convolution(left,kernel);
+                    for(int t=0;t<cnt;++t)edge[j+d*t]-=val[len-1+t];
+                }
+            }
+        }
+        self(self,m,r,mid,last);
+    };
+    solve_rows(solve_rows,0,n,0,int(a.size()));
+    return a.back().count.val();
+}

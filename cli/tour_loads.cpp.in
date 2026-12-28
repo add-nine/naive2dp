@@ -1,0 +1,86 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$mod>;
+    constexpr int D=$degree, base=$base;
+    int n=x.$parent.size()+1;
+    int k=min<int>(x.$requests.size(),x.$bound/$unit);
+    vector<vector<int>> child(n);
+    vector<int> rank(n),depth(n);
+    int levels=bit_width((unsigned)n);
+    vector<vector<int>> up(levels,vector<int>(n));
+    for(int v=1;v<n;++v){
+        int u=up[0][v]=x.$parent[v-1]-base;
+        rank[v]=child[u].size();
+        child[u].push_back(v);
+        depth[v]=depth[u]+1;
+    }
+    for(int j=1;j<levels;++j)for(int i=1;i<n;++i)
+        up[j][i]=up[j-1][up[j-1][i]];
+    auto jump=[&](int v,int d){
+        for(int j=0;d;++j,d>>=1)if(d&1)v=up[j][v];
+        return v;
+    };
+    auto lca=[&](int a,int b){
+        if(depth[a]<depth[b])swap(a,b);
+        a=jump(a,depth[a]-depth[b]);
+        if(a==b)return a;
+        for(int j=levels-1;j>=0;--j)if(up[j][a]!=up[j][b]){
+            a=up[j][a]; b=up[j][b];
+        }
+        return up[0][a];
+    };
+    // 各経路を最小共通祖先で二つに分け、部分木を出入りする個数を差分で集計する。
+    vector<int> enter(n),leave(n),from_above(n),to_above(n);
+    vector<array<int,D>> cross(n);
+    for(const auto& p:x.$requests){
+        int s=p.$source-base,t=p.$target-base,v=lca(s,t);
+        ++leave[s];--leave[v];
+        ++enter[t];--enter[v];
+        int a=s==v?-1:jump(s,depth[s]-depth[v]-1);
+        int b=t==v?-1:jump(t,depth[t]-depth[v]-1);
+        if(a!=-1)--to_above[a];
+        if(b!=-1)--from_above[b];
+        if(a!=-1&&b!=-1)++cross[a][rank[b]];
+    }
+    for(int i=n-1;i>0;--i){
+        enter[up[0][i]]+=enter[i];
+        leave[up[0][i]]+=leave[i];
+        from_above[i]+=enter[i];
+        to_above[i]+=leave[i];
+    }
+    // ways[v][r] は部分木 v で使える容量が r のときの合計。
+    vector<vector<Mint>> ways(n,vector<Mint>(k+1));
+    for(int v=n-1;v>=0;--v){
+        const auto& ch=child[v];
+        int d=ch.size(),full=(1<<d)-1;
+        struct Step{int used,bit,child,extra;Mint weight;};
+        vector<Step> steps;
+        for(int mask=0;mask<full;++mask)for(int i=0;i<d;++i)if(!(mask>>i&1)){
+            // 既に訪ねた子から、次の子を経由して後の子に運ぶ分は使えない。
+            int extra=0;
+            Mint weight=1;
+            bool ok=true;
+            for(int j=0;j<d;++j)if(j!=i){
+                int u=ch[j];
+                if(mask>>j&1){
+                    weight*=j<i?$normal:$inverted;
+                    extra+=to_above[u];
+                    for(int b=0;b<d;++b)
+                        if(b!=i&&!(mask>>b&1))extra+=cross[u][b];
+                }else{
+                    extra+=from_above[u];
+                    if(cross[u][i])ok=false;
+                }
+            }
+            if(ok)steps.push_back({mask,1<<i,ch[i],extra,weight});
+        }
+        for(int r=max(enter[v],leave[v]);r<=k;++r){
+            array<Mint,1<<D> dp{};
+            dp[0]=1;
+            for(auto& s:steps)if(r>=s.extra)
+                dp[s.used|s.bit]+=dp[s.used]*ways[s.child][r-s.extra]*s.weight;
+            ways[v][r]=dp[full];
+        }
+    }
+    return ways[0][k].val();
+}

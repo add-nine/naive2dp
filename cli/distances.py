@@ -1,6 +1,6 @@
 """Learn two reductions and an affine distance kernel on all ordered vertex pairs."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from itertools import product
 from pathlib import Path
 
@@ -22,6 +22,7 @@ class Distance:
     inner: str
     outer: str
     exclude_self: bool
+    tie: int = 0
 
     def describe(self):
         return {"topology": "tree", "learner": "distance", **asdict(self)}
@@ -42,9 +43,11 @@ class Distance:
                 v, p, d = stack.pop()
                 if v != root or not self.exclude_self:
                     slope = x[self.weight][v] if self.slope == "weight" else 1
-                    scores.append(slope * d + (x[self.weight][v] if self.intercept else 0))
+                    score = slope * d + (x[self.weight][v] if self.intercept else 0)
+                    scores.append((score, self.tie * v) if self.tie else score)
                 stack.extend((u, v, d + w) for u, w in g[v] if u != p)
-            values.append(REDUCE[self.inner](scores))
+            best = REDUCE[self.inner](scores)
+            values.append(self.base + self.tie * best[1] if self.tie else best)
         return REDUCE[self.outer](values) if self.outer else values
 
     def plans(self, schema):
@@ -72,7 +75,11 @@ class Distance:
         merge = "return {a.value+b.value,a.slope+b.slope};"
         if self.inner != "sum":
             cmp = "<" if self.inner == "min" else ">"
-            merge = f"if(!a.slope)return b; if(!b.slope)return a; return a.value {cmp} b.value?a:b;"
+            tie = ""
+            if self.tie:
+                by = cmp if self.tie == 1 else (">" if cmp == "<" else "<")
+                tie = f"if(a.value==b.value)return a.index {by} b.index?a:b;"
+            merge = f"if(!a.slope)return b; if(!b.slope)return a; {tie} return a.value {cmp} b.value?a:b;"
         result = "return Answer(values.begin(), values.end());"
         if self.outer == "sum":
             result = "return accumulate(values.begin(),values.end(),Wide(0));"
@@ -88,6 +95,10 @@ class Distance:
             "SLOPE": weight if self.slope == "weight" else "1",
             "BIAS": weight if self.intercept else "0",
             "MERGE": merge,
+            "ID": "int index;" if self.tie else "",
+            "INIT": f",v+{self.base}" if self.tie else "",
+            "COPY": ",a.index" if self.tie else "",
+            "VALUE": "index" if self.tie else "value",
             "READ": "rest" if self.exclude_self else "merge(rest, local(v))",
             "RESULT": result,
         }.items():
@@ -136,7 +147,7 @@ def distances(schema):
                 for exclude in (False, True):
                     if exclude and (schema.fields[n]["min"] < 2 or (inner == "sum" and not intercept)):
                         continue
-                    yield Distance(
+                    model = Distance(
                         n,
                         field,
                         ends,
@@ -149,3 +160,7 @@ def distances(schema):
                         final,
                         exclude,
                     )
+                    yield model
+                    if not final and inner != "sum":
+                        for tie in (-1, 1):
+                            yield replace(model, tie=tie)

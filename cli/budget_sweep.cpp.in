@@ -1,0 +1,48 @@
+Answer solve(const Input& x){
+    int n=x.@N,m=x.@M;
+    vector<int> price(n+1,m+1);
+    for(int i=0;i<n;++i){
+        long long v=@ROW;
+        price[i]=min<long long>(m+1,@PRICE);
+    }
+
+    // 価格が等しければ先の位置を優先して区間最小値を求める。
+    auto earlier=[&](int i,int j){return price[i]<=price[j]?i:j;};
+    int h=bit_width(unsigned(n));
+    vector<vector<int>> table(h,vector<int>(n));
+    iota(table[0].begin(),table[0].end(),0);
+    for(int j=1;j<h;++j){
+        int w=1<<(j-1);
+        for(int i=0;i+2*w<=n;++i)
+            table[j][i]=earlier(table[j-1][i],table[j-1][i+w]);
+    }
+    auto least=[&](int l,int r){
+        if(l==r)return n;
+        int j=bit_width(unsigned(r-l))-1;
+        return earlier(table[j][l],table[j][r-(1<<j)]);
+    };
+    long long ans=0;
+    struct Range {int l,p,offset,size;};
+    vector<Range> stack;
+    stack.reserve(n);
+    auto visit=[&](int l,int start,int size){
+        int p=least(l,n);
+        // 最小価格に届くまでは、この区間の消費額は全て同じ。
+        long long used=start;
+        int end=start+min(size,price[p]);
+        for(long long k=max(1,start);k<end;++k)ans@FOLD(@VALUE);
+        if(price[p]<size)stack.push_back({l,p,start,size});
+    };
+    visit(0,0,m+1);
+    while(!stack.empty()){
+        auto [l,p,start,size]=stack.back();
+        stack.pop_back();
+        // p より前で新たに買えるものが現れるまで、最初に買う位置は p。
+        int q=least(l,p);
+        int bound=min(size,price[q]);
+        if(bound<size)stack.push_back({l,q,start,size});
+        // 価格を引くと残額は 0 から始まるので、後続の操作で同じ分割を繰り返す。
+        visit(p+1,start+price[p],bound-price[p]);
+    }
+    return ans;
+}

@@ -1,0 +1,84 @@
+struct Loss {
+    vector<long long> points, prefix{0};
+
+    void prepare() {
+        sort(points.begin(), points.end());
+        for (int i = 0; i < (int)points.size(); ++i) points[i] -= @INNER@LL * i;
+        // 間隔を引くと元の大小関係が変わり得る。
+        sort(points.begin(), points.end());
+        for (auto v : points) prefix.push_back(prefix.back() + v);
+    }
+
+    int count(long long t) const {
+        return upper_bound(points.begin(), points.end(), t) - points.begin();
+    }
+
+    long long cost(long long t) const {
+        int k = count(t);
+        return t * (2LL * k - (int)points.size()) + prefix.back() - 2 * prefix[k];
+    }
+};
+
+struct Block {
+    int l, r;
+    long long median, cost;
+};
+
+Answer solve(const Input& x) {
+    constexpr int K = @COUNT@;
+    vector<Loss> groups(K);
+    for (int i = 0; i < @N@; ++i) groups[@KEY@].points.push_back(@POINT@);
+    erase_if(groups, [](const auto& g) { return g.points.empty(); });
+    for (auto& g : groups) g.prepare();
+
+    int m = groups.size();
+    vector<int> order(m), size(m + 1);
+    vector<long long> shift(m + 1);
+    // 各組の累積個数を足し、区間全体の下側中央値を求める。
+    auto merge = [&](Block a, Block b) {
+        int l = a.l, r = b.r;
+        long long lo = b.median, hi = a.median;
+        while (lo < hi) {
+            long long mid = lo + (hi - lo) / 2;
+            int count = 0;
+            for (int j = l; j < r; ++j) count += groups[order[j]].count(mid + shift[j]);
+            if (2 * count >= size[r] - size[l]) hi = mid;
+            else lo = mid + 1;
+        }
+        long long cost = 0;
+        for (int j = l; j < r; ++j) cost += groups[order[j]].cost(lo + shift[j]);
+        return Block{l,r,lo,cost};
+    };
+
+    long long ans = LLONG_MAX;
+    auto dfs = [&](auto&& self, int mask, int i, array<Block,K> stack, int top, long long cost) -> void {
+        if (cost >= ans) return;
+        if (i == m) {
+            ans = cost;
+            return;
+        }
+        for (int c = 0; c < m; ++c) {
+            if (mask >> c & 1) continue;
+            const auto& g = groups[c];
+            int n = g.points.size();
+            order[i] = c;
+            size[i+1] = size[i] + n;
+            // 前の組が占める幅と必要な間隔を引くと、残る制約は単調非減少になる。
+            shift[i+1] = shift[i] + (n-1) * @INNER@LL + @OUTER@LL;
+            auto center = g.points[(n-1)/2];
+            Block b{i,i+1,center-shift[i],g.cost(center)};
+            auto next = stack;
+            int t = top;
+            long long value = cost;
+            while (t && next[t-1].median > b.median) {
+                auto a = next[--t];
+                value -= a.cost;
+                b = merge(a,b);
+            }
+            next[t++] = b;
+            self(self,mask | 1<<c,i+1,next,t,value+b.cost);
+        }
+    };
+    dfs(dfs,0,0,{},0,0);
+    return ans;
+}

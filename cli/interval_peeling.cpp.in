@@ -1,0 +1,51 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x) {
+    using Mint = atcoder::static_modint<$mod>;
+    int n=x.$n;
+    Mint total=$total, same=$same;
+    // end[l][i] は左端が l より大きく i を覆う区間の右端の最小値。
+    vector end(n+2,vector<int>(n+2,n+1));
+    for(auto q:x.$array) end[q.$left-1][q.$right]=q.$right;
+    for(int l=n-1;l>=0;--l){
+        int next=n+1;
+        for(int i=n;i>l;--i){
+            next=min(next,end[l][i]);
+            end[l][i]=min(next,end[l+1][i]);
+        }
+    }
+    // 空白を飛ばして同じ色だけを含む区間を消す。全て消せる列の重みを求める。
+    vector ways(n+2,vector<Mint>(n+2));
+    vector first(n+2,vector<int>(n+2)),last=first;
+    vector weight(n+2,vector<Mint>(n+2));
+    for(int l=n;l>=0;--l) {
+        ways[l][l+1]=1;
+        vector dp(n+2,vector<Mint>(n+2));
+        Mint all=1;
+        for(int r=l+2;r<=n+1;++r) {
+            all*=total;
+            // 両端の内側だけでは覆えない位置が、消え残る一色の列を決める。
+            int prev=0;
+            Mint w=1;
+            for(int i=l+1;i<r;++i) if(end[l][i]>=r) {
+                if(prev) w*=same*ways[prev][i];
+                else first[l][r]=i;
+                prev=i;
+            }
+            last[l][r]=prev;
+            if(prev) weight[l][r]=w*ways[prev][r];
+
+            // 末尾の一色を追加する。直前の色と異なる場合だけ列を分ける。
+            ways[l][r]=all;
+            for(int p=l;p+1<r;++p) {
+                int i=first[p][r], j=last[p][r];
+                if(!i) continue;
+                Mint prefix=p==l?total*ways[l][i]:(total-same)*dp[p][i];
+                Mint val=prefix*weight[p][r];
+                dp[j][r]+=val;
+                ways[l][r]-=val;
+            }
+        }
+    }
+    return ways[0][n+1].val();
+}

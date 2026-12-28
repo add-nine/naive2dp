@@ -528,3 +528,47 @@ def subset_groups(schema, oracle, samples, seed, hints, log):
         if models:
             yield separate(models, layout, schema, oracle, rng, interview)
     yield from combined
+
+
+def infer_rule(s, oracle, seed, log):
+    """Synthesize one shared Boolean function for all sites of a labelled set."""
+    from identify import identify
+    from mask_dynamics import SiteRule
+
+    if s.kind != "modular" or s.output.get("modulus", 1 << 31) >= 1 << 31:
+        return []
+    form = s.integer_sequence(1, constraints=("bound",))
+    if not form:
+        return []
+    size, field, params = form
+    if len(params) != 1 or not 2 <= s.fields[size]["max"] <= 16:
+        return []
+    n = params[0]
+    if (
+        s.domain.constraints != [{"kind": "bound", "left": field + "[*]", "right": size}]
+        or s.fields[field]["element"]["min"] != 1
+        or s.fields[n]["min"] < 1
+        or s.small_bounds(n)[0] != 1
+        or s.small_bounds(size)[0] != 1
+        or s.small_bounds(size)[1] < 3
+        or s.small_bounds(n)[1] < 4
+        or s.small_bounds(n)[1] > 64
+        or s.small_bounds(size)[1] > 9
+    ):
+        return []
+    mod = s.output["modulus"]
+    # Each site has a private bit. Encode its enabled value by zero.
+    # On the selected site the old bit is known, eliminating two free entries.
+    candidates = [
+        SiteRule(size, field, n, mod, t, rev) for t in product((0, 1), repeat=6) for rev in (False, True)
+    ]
+
+    def probes():
+        for m in (1, 2, 3):
+            for steps in (2, 3, 4):
+                for a in product(range(1, m + 1), repeat=m):
+                    x = {size: m, n: steps, field: list(a)}
+                    if s.within_small(x) and s.domain.legal(x):
+                        yield x
+
+    return identify(s, oracle, candidates, probes(), log)

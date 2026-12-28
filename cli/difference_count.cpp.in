@@ -1,0 +1,136 @@
+#include <atcoder/modint>
+namespace difference_count {
+using mint=atcoder::static_modint<@MOD>;
+using ll=long long;
+constexpr int dim=@DIM;
+constexpr ll neg=-(1LL<<60);
+using Graph=array<array<ll,dim>,dim>;
+using Poly=map<unsigned long long,mint>;
+using Table=array<array<mint,dim+1>,dim+1>;
+struct Counter{
+    Table choose{},prefix{};
+
+    Counter(){
+        // prefix[d] は x^d の離散積分。隣り合う二点での差が x^d になる。
+        choose[0][0]=1;
+        for(int i=1;i<=dim;++i){
+            choose[i][0]=1;
+            for(int j=1;j<=i;++j)choose[i][j]=choose[i-1][j-1]+choose[i-1][j];
+            auto& q=prefix[i-1];
+            q[i]=1;
+            for(int j=0;j<i-1;++j)for(int k=1;k<=j+1;++k)
+                q[k]-=choose[i][j]*prefix[j][k];
+            for(auto& v:q)v/=i;
+        }
+    }
+
+    // g[i][j] は x[j]-x[i] の下限。正の閉路があれば両立しない。
+    bool feasible(int mask,Graph g,bool& bounded){
+        auto live=[&](int i){return mask>>i&1;};
+        for(int k=0;k<dim;++k)if(live(k)){
+            for(int i=0;i<dim;++i)if(live(i) && g[i][k]!=neg)
+                for(int j=0;j<dim;++j)if(live(j) && g[k][j]!=neg)
+                    g[i][j]=max(g[i][j],g[i][k]+g[k][j]);
+            for(int i=0;i<dim;++i)if(live(i) && g[i][i]>0)return false;
+        }
+        for(int i=0;i<dim;++i)if(live(i) && (g[0][i]==neg || g[i][0]==neg))bounded=false;
+        return true;
+    }
+
+    // 区間の両端を代入し、一変数を消した後の多項式に寄与を加える。
+    void endpoint(Poly& next,const Poly& f,int v,int u,ll offset,int sign){
+        Table coef{};
+        for(int d=0;d<dim;++d)for(int j=1;j<=d+1;++j){
+            mint power=sign;
+            for(int k=j;k>=0;--k){
+                coef[d][k]+=power*prefix[d][j]*choose[j][k];
+                power*=offset;
+            }
+        }
+        for(auto [key,c]:f){
+            int d=key>>(4*v)&15;
+            auto base=key&~(15ULL<<(4*v));
+            for(int k=0;k<=(u?d+1:0);++k)
+                next[base+(1ULL*k<<(4*u))]+=c*coef[d][k];
+        }
+    }
+
+    mint sum(int mask,const Graph& g,const Poly& f){
+        if(mask==1)return f.contains(0)?f.at(0):mint(0);
+        auto live=[&](int i){return mask>>i&1;};
+        int v=-1,work=INT_MAX;
+        for(int i=1;i<dim;++i)if(live(i)){
+            int l=0,r=0;
+            for(int j=0;j<dim;++j)if(live(j) && i!=j){
+                l+=g[j][i]!=neg;
+                r+=g[i][j]!=neg;
+            }
+            if(l*r<work)v=i,work=l*r;
+        }
+        int rest=mask^(1<<v);
+        mint ans=0;
+        for(int a=0;a<dim;++a)if((rest>>a&1) && g[a][v]!=neg)
+            for(int b=0;b<dim;++b)if((rest>>b&1) && g[v][b]!=neg){
+                // 下限を与える変数 a と上限を与える変数 b を固定する。
+                // 同値の場合は添字が小さい方に割り当て、領域の重複を防ぐ。
+                Graph h=g;
+                h[a][b]=max(h[a][b],g[a][v]+g[v][b]);
+                for(int i=0;i<dim;++i)if(rest>>i&1){
+                    if(g[i][v]!=neg)h[i][a]=max(h[i][a],g[i][v]-g[a][v]+(i<a));
+                    if(g[v][i]!=neg)h[b][i]=max(h[b][i],g[v][i]-g[v][b]+(i<b));
+                }
+                bool bounded=true;
+                if(!feasible(rest,h,bounded))continue;
+                Poly next;
+                endpoint(next,f,v,b,1-g[v][b],1);
+                endpoint(next,f,v,a,g[a][v],-1);
+                ans+=sum(rest,h,next);
+            }
+        return ans;
+    }
+};
+}
+Answer solve(const Input& x){
+    using namespace difference_count;
+    int n=x.@N;
+    vector<vector<pair<int,ll>>> eq(n+1);
+    for(int i=0;i<x.@M;++i){
+        int a=@LEFT-1,b=@RIGHT;
+        ll w=@WEIGHT;
+        eq[a].emplace_back(b,w);
+        eq[b].emplace_back(a,-w);
+    }
+    // 差が決まっている累積和をまとめ、代表からの差を記録する。
+    vector<int> id(n+1,-1);
+    vector<ll> delta(n+1);
+    int count=0;
+    for(int root=0;root<=n;++root)if(id[root]<0){
+        id[root]=count++;
+        vector<int> stack{root};
+        while(!stack.empty()){
+            int i=stack.back();
+            stack.pop_back();
+            for(auto [j,w]:eq[i]){
+                if(id[j]<0){
+                    id[j]=id[i];
+                    delta[j]=delta[i]+w;
+                    stack.push_back(j);
+                }else if(delta[j]!=delta[i]+w)return 0;
+            }
+        }
+    }
+    Graph g;
+    for(auto& row:g)row.fill(neg);
+    for(int i=0;i<count;++i)g[i][i]=0;
+    for(int i=1;i<=n;++i){
+        ll& bound=g[id[i-1]][id[i]];
+        bound=max(bound,delta[i-1]-delta[i]);
+    }
+    int mask=(1<<count)-1;
+    Counter calc;
+    bool bounded=true;
+    // 矛盾の有無を調べてから、原点を固定しても自由に動かせる変数があるか調べる。
+    if(!calc.feasible(mask,g,bounded))return 0;
+    if(!bounded)return @MISSING;
+    return calc.sum(mask,g,{{0,1}}).val();
+}

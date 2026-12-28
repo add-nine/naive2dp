@@ -1,0 +1,21 @@
+@INCLUDE@
+
+Answer solve(const Input& x) {
+    using Count = @COUNT@;
+    constexpr int gap = @GAP@;
+    @SETUP@
+    array<Count, @SIGMA@> last{};
+    array<Count, gap> history;
+    history.fill(1);
+    Count total = 1;
+    for (int i = 0; i < ssize(x.@KEY@); ++i) {
+        int c = @ENCODE@;
+        // 末尾が c の列は、今回の位置を使って全て作り直せる。
+        Count ways = history[i % gap];
+        total = total - last[c] + ways;
+        last[c] = ways;
+        history[i % gap] = total;
+    }
+    Count ans = total - 1;
+    return @ANSWER@;
+}

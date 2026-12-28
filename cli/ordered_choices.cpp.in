@@ -1,0 +1,147 @@
+using ll=long long;
+constexpr ll inf=1LL<<60;
+
+struct Line {
+    ll m,b;
+    ll at(ll x)const{return m*x+b;}
+};
+
+// 傾きと問い合わせの順がそれぞれ単調なときの直線の最小値。
+struct Hull {
+    vector<Line> lines;
+    int head=0,sign;
+    Hull(ll step):sign(step>0?-1:1){}
+    bool empty()const{return head==(int)lines.size();}
+    void add(ll slope,ll value){
+        Line z={slope*sign,value};
+        if(!empty()&&lines.back().m==z.m){
+            if(lines.back().b<=z.b)return;
+            lines.pop_back();
+        }
+        while((int)lines.size()>=head+2){
+            auto a=lines[lines.size()-2],b=lines.back();
+            if((__int128)(b.b-a.b)*(b.m-z.m)<(__int128)(z.b-b.b)*(a.m-b.m))break;
+            lines.pop_back();
+        }
+        lines.push_back(z);
+    }
+    ll best(ll x){
+        x*=sign;
+        if(sign>0){
+            while(head+1<(int)lines.size()&&lines[head].at(x)>=lines[head+1].at(x))++head;
+            return lines[head].at(x);
+        }
+        while(head+1<(int)lines.size()&&lines.back().at(x)>=lines[lines.size()-2].at(x))
+            lines.pop_back();
+        return lines.back().at(x);
+    }
+};
+
+struct Cut {int group,rank;ll cost;};
+
+// 境界の順序を固定し、隣の境界との積を直線の値に置き換える。
+ll chain_min(const vector<Cut>& cuts,ll ab,ll bc){
+    Hull a(ab),b(bc);
+    ll ans=inf;
+    for(auto [g,k,y]:cuts){
+        if(g==0)a.add(ab*k,y);
+        if(g==1)b.add(bc*k,y+a.best(k));
+        if(g==2)ans=min(ans,y+b.best(k));
+    }
+    return ans;
+}
+
+// 両端だけが相互作用するときは、三つの境界が初めて左右に分かれる区間で数える。
+ll split_min(const vector<Cut>& cuts,ll ac){
+    Hull hull(-ac);
+    ll ans=inf;
+    auto rec=[&](auto&& self,int l,int r)->void{
+        if(r-l<3)return;
+        int m=(l+r)/2;
+        for(int dir:{1,-1}){
+            // 中央の境界を同じ側の端とまとめ、反対側の端から問い合わせる。
+            hull.head=0;
+            hull.lines.clear();
+            ll mid=inf;
+            for(int i=dir==1?m-1:m;l<=i&&i<r;i-=dir){
+                auto [g,k,y]=cuts[i];
+                if(g==1)mid=min(mid,y);
+                if(g==1-dir&&mid<inf)hull.add(dir*ac*k,mid+y);
+            }
+            if(hull.empty())continue;
+            for(int i=dir==1?m:m-1;l<=i&&i<r;i+=dir){
+                auto [g,k,y]=cuts[i];
+                if(g==1+dir)ans=min(ans,y+hull.best(dir*k));
+            }
+        }
+        self(self,l,m);
+        self(self,m,r);
+    };
+    rec(rec,0,cuts.size());
+    return ans;
+}
+
+Answer solve(const Input& x){
+    constexpr int m=@SIZE;
+    constexpr int group[3][2]=@GROUP;
+    constexpr ll unary[m]=@SINGLE;
+    constexpr ll pair_cost[m][m]=@PAIR;
+    constexpr ll d[3][3]=@D;
+    int n=x.@N;
+    vector<int> value(n),id(n,-1);
+    ll left[m]={},right[m]={};
+    // 各組を後半の値で初期化し、一つだけ前半の値に変えた差を測る。
+    for(int i=0;i<n;++i){
+        int a=@FIRST-(@LOW),b=@SECOND-(@LOW);
+        value[i]=a;
+        if(a!=b)for(int g=0;g<3;++g){
+            auto [p,q]=group[g];
+            if(min(a,b)==min(p,q)&&max(a,b)==max(p,q)){
+                id[i]=g;
+                value[i]=q;
+            }
+        }
+        ++right[value[i]];
+    }
+    ll base=0;
+    vector<ll> delta(n);
+    for(int i=0;i<n;++i){
+        int v=value[i],u=id[i]<0?v:group[id[i]][0];
+        --right[v];
+        base+=unary[v];
+        delta[i]=unary[u]-unary[v];
+        for(int j=0;j<m;++j){
+            base+=left[j]*pair_cost[j][v];
+            delta[i]+=left[j]*(pair_cost[j][u]-pair_cost[j][v]);
+            delta[i]+=right[j]*(pair_cost[u][j]-pair_cost[v][j]);
+        }
+        ++left[v];
+    }
+
+    // 同じ二択を持つ位置では、入れ替えによって前半と後半に分けられる。
+    ll ans=0;
+    array<int,3> order={0,1,2};
+    vector<Cut> cuts;
+    cuts.reserve(n+3);
+    do{
+        int pos[3],count[3]={};
+        ll sum[3]={};
+        cuts.clear();
+        for(int i=0;i<3;++i){
+            pos[order[i]]=i;
+            cuts.push_back({i,0,0});
+        }
+        for(int i=0;i<n;++i)if(id[i]>=0){
+            int g=id[i];
+            sum[g]+=delta[i]+d[g][g]*count[g];
+            // 後の組の要素が先に現れた分を、境界の積から補正する。
+            for(int h=0;h<3;++h)if(pos[g]<pos[h])
+                sum[g]+=(d[h][g]-d[g][h])*count[h];
+            cuts.push_back({pos[g],++count[g],sum[g]});
+        }
+        auto [a,b,c]=order;
+        ll val=d[a][c]?split_min(cuts,d[a][c]):chain_min(cuts,d[a][b],d[b][c]);
+        ans=min(ans,val);
+    }while(next_permutation(order.begin(),order.end()));
+    return @SIGN*(base+ans);
+}

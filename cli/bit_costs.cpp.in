@@ -1,0 +1,52 @@
+Answer solve(const Input& x){
+    using Cost=long long;
+    constexpr Cost inf=1LL<<61;
+    int n=x.$moves.size(),m=1<<n;
+    Cost step=${a}LL*x.$price+${b}LL;
+    vector<Cost> mask(m),base(m);
+    // ビットをまだ見ていない段階では、奇数回使う操作を一度ずつ行えばよい。
+    for(int g=1;g<m;++g){
+        auto& op=x.$moves[countr_zero(unsigned(g))];
+        mask[g]=mask[g&(g-1)]^op.$mask;
+        Cost fee=${c}LL*op.$cost+${d}LL;
+        base[g]=min(inf,base[g&(g-1)]+fee);
+    }
+    // 始点は 0 または入力の始点、終点は全ビット 1 または入力の終点。
+    using Table=array<array<vector<Cost>,2>,2>;
+    Table dp;
+    for(auto& row:dp)for(auto& a:row)a=base;
+    for(int k=0;k<$bits;++k){
+        auto bit=[&](Cost v){return int(v>>k&1);};
+        Table next;
+        for(int i=0;i<2;++i){
+            int from=i?bit(x.$source):0;
+            vector<Cost> dist(m,inf);
+            // 上位の 1 ビットが 0 のときだけ、最初の桁上がりができる。
+            for(int g=0;g<m;++g)if(bit(mask[g])==from)
+                dist[g]=min(inf,dp[i][0][g]+step);
+
+            // 桁上がり直後は上位が 1、下位が 0。次の桁上がりまでの費用を辺とする。
+            vector<bool> done(m);
+            for(int iter=0;iter<m;++iter){
+                int u=-1;
+                for(int g=0;g<m;++g)if(!done[g]&&(u<0||dist[g]<dist[u]))u=g;
+                if(u<0||dist[u]==inf)break;
+                done[u]=true;
+                for(int g=0;g<m;++g)if(bit(mask[g]))
+                    dist[u^g]=min(dist[u^g],dist[u]+dp[0][0][g]+step);
+            }
+            // 一度も桁上がりしない経路と、最後の桁上がりから終点まで進む経路を比較する。
+            for(int j=0;j<2;++j){
+                int to=j?bit(x.$target):1;
+                auto& res=next[i][j];
+                res.assign(m,inf);
+                for(int g=0;g<m;++g)if((from^bit(mask[g]))==to)res[g]=dp[i][j][g];
+                for(int g=0;g<m;++g)if((1^bit(mask[g]))==to)
+                    for(int u=0;u<m;++u)res[u^g]=min(res[u^g],dist[u]+dp[0][j][g]);
+            }
+        }
+        dp=move(next);
+    }
+    Cost best=*min_element(dp[1][1].begin(),dp[1][1].end());
+    return best==inf?$missing:best;
+}

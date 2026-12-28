@@ -86,6 +86,7 @@ class Relation:
     each: bool = False
     starts: Domain | None = None
     empty: int | None = None
+    exclusions: tuple = ()
 
     @property
     def plain(self):
@@ -104,6 +105,8 @@ class Relation:
             *self.accept,
             self.controller,
         ]
+        for _, pairs in self.exclusions:
+            uses_now.extend(k for _, k in pairs)
         for edge in self.edges:
             uses_now.extend((*edge.guards, edge.weight))
             if edge.domain:
@@ -135,6 +138,9 @@ class Relation:
             env = dict(zip(self.keys, state, strict=True))
             if not all(value(t, x, env) for t in self.preconditions):
                 return default
+            for field, pairs in self.exclusions:
+                if any(all((row[a] if a else row) == env[k] for a, k in pairs) for row in x[field]):
+                    return default
             stop = value(self.boundary, x, env)
             how = self.reduction
             local = default

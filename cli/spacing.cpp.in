@@ -1,0 +1,147 @@
+using ll=long long;
+
+// 単調な差分列の値が変わる位置と、その増分を保持する。
+struct Jump {
+    Jump *l=nullptr,*r=nullptr;
+    ll weight,sum;
+    int pos,shift,lo,hi;
+    unsigned priority;
+};
+ll mass(Jump* t){return t?t->sum:0;}
+void pull(Jump* t){
+    t->sum=t->weight+mass(t->l)+mass(t->r);
+    t->lo=t->l?t->l->lo:t->pos;
+    t->hi=t->r?t->r->hi:t->pos;
+}
+void move_by(Jump* t,int d){
+    if(t){t->pos+=d;t->shift+=d;t->lo+=d;t->hi+=d;}
+}
+void push(Jump* t){
+    if(t->shift){
+        move_by(t->l,t->shift);
+        move_by(t->r,t->shift);
+        t->shift=0;
+    }
+}
+
+// 位置で木を分け、同じ位置の増分は一つにまとめる。
+void partition_at(Jump* t,int key,Jump*& a,Jump*& b,ll& weight){
+    if(!t||t->hi<key){a=t;b=nullptr;return;}
+    if(t->lo>key){a=nullptr;b=t;return;}
+    push(t);
+    if(t->pos==key){
+        weight+=t->weight;
+        a=t->l;
+        b=t->r;
+    }else if(t->pos<key){
+        a=t;
+        partition_at(t->r,key,t->r,b,weight);
+        pull(t);
+    }else{
+        b=t;
+        partition_at(t->l,key,a,t->l,weight);
+        pull(t);
+    }
+}
+Jump* unite(Jump* a,Jump* b){
+    if(!a||!b)return a?a:b;
+    if(a->priority<b->priority)swap(a,b);
+    push(a);
+    Jump *l,*r;
+    partition_at(b,a->pos,l,r,a->weight);
+    a->l=unite(a->l,l);
+    a->r=unite(a->r,r);
+    pull(a);
+    return a;
+}
+
+// 左から need だけを負の部分に残す。境目で余った分は後で正の部分に戻す。
+void divide(Jump* t,ll need,Jump*& a,Jump*& b,int& pos,ll& extra){
+    if(!need){a=nullptr;b=t;return;}
+    if(need==mass(t)){a=t;b=nullptr;return;}
+    push(t);
+    ll left=mass(t->l);
+    if(need<=left){
+        b=t;
+        divide(t->l,need,a,t->l,pos,extra);
+    }else if(need>=left+t->weight){
+        a=t;
+        divide(t->r,need-left-t->weight,t->r,b,pos,extra);
+    }else{
+        a=t;
+        b=t->r;
+        t->r=nullptr;
+        pos=t->pos;
+        extra=left+t->weight-need;
+        t->weight-=extra;
+    }
+    pull(t);
+}
+ll before(Jump* t,int k){
+    ll ans=0;
+    while(t&&t->lo<k){
+        if(t->hi<k)return ans+t->sum;
+        push(t);
+        if(t->pos>=k)t=t->l;
+        else{
+            ans+=mass(t->l)+t->weight;
+            t=t->r;
+        }
+    }
+    return ans;
+}
+
+Answer solve(const Input& x){
+    constexpr int gap=@GAP;
+    int n=x.@N,k=count(x.@S.begin(),x.@S.end(),@MARK);
+    if(k<2)return 0;
+    // 余白がないときは配置が一意に決まる。
+    if(n-1==gap*(k-1)){
+        int diff=0;
+        ll cost=0;
+        for(int i=0;i<n-1;++i){
+            diff+=(x.@S[i]==@MARK)-(i%gap==0);
+            cost+=diff>0?diff*(@RIGHT):-diff*(@LEFT);
+        }
+        return cost;
+    }
+    vector<Jump> pool;
+    pool.reserve(2*n+1);
+    unsigned state=123456789;
+    auto make_jump=[&](int pos,ll weight){
+        state^=state<<13;
+        state^=state>>17;
+        state^=state<<5;
+        pool.push_back({nullptr,nullptr,weight,weight,pos,0,pos,pos,state});
+        return &pool.back();
+    };
+    // 先頭より前に配置した場合の費用を、移動で節約できる額より大きくする。
+    ll penalty=1;
+    for(int i=0;i<n-1;++i)penalty+=max(@LEFT,@RIGHT);
+    ll ans=penalty*k;
+    Jump* neg=nullptr;
+    Jump* pos[gap]={};
+    pos[0]=make_jump(0,penalty);
+    int count_left=0;
+    for(int i=0;i<n;++i){
+        // この位置に最後の一つを置くことで節約できる分を引く。
+        ans-=before(pos[i%gap],k);
+        if(i+1==n)break;
+        count_left+=x.@S[i]==@MARK;
+        ll l=@LEFT,r=@RIGHT;
+        ans+=l*(k-count_left);
+
+        // 前回の負の部分と、指定の間隔だけ前の正の部分を足す。
+        Jump*& next=pos[(i+1)%gap];
+        move_by(next,1);
+        ll need=mass(neg)+r;
+        auto all=unite(neg,next);
+        // 境界の左側の個数が元の個数に達すると、費用の差が -r から l に変わる。
+        all=unite(all,make_jump(count_left,l+r));
+        int at=0;
+        ll extra=0;
+        divide(all,need,neg,next,at,extra);
+        if(extra)next=unite(next,make_jump(at,extra));
+    }
+    return ans;
+}

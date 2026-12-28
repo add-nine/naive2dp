@@ -1,0 +1,73 @@
+@INCLUDE@
+
+Answer solve(const Input& x) {
+    using Count = @COUNT@;
+    constexpr int k = @COPIES@, gap = @GAP@, sigma = @SIGMA@;
+    int n = ssize(x.@KEY@);
+    @SETUP@
+
+    // 同じ部分列を作る選び方のうち、左から最初に見つかる位置だけを使う。
+    vector<array<int, sigma>> next(n + 1);
+    next[n].fill(n);
+    for (int i = n - 1; i >= 0; --i) {
+        next[i] = next[i + 1];
+        next[i][@ENCODE@] = i;
+    }
+
+    @RULE@
+    // 最後の 1 組を除き、各組で最後に選ぶ位置を固定する。
+    using Positions = array<int, k>;
+    Positions start{}, end{};
+    Count ans = 0;
+    auto split = [&](auto&& self, int j, int l) -> void {
+        start[j] = l;
+        if (j + 1 < k) {
+            for (int r = l + 1; r <= n - (k - j - 1) * gap; ++r) {
+                end[j] = r;
+                self(self, j + 1, r + gap - 1);
+            }
+            return;
+        }
+        end[j] = n;
+        Positions step{};
+        int size = 1;
+        for (int t = 0; t < k; ++t) {
+            step[t] = size;
+            size *= end[t] - start[t] + 1;
+        }
+
+        // 各組で読んだ長さをまとめて添字にする。全ての組に同じ記号を追加する。
+        @SEED@
+        for (int mask = 0; mask < size; ++mask) {
+            @SKIP@
+            Positions from{};
+            bool done = mask != 0;
+            int rest = mask;
+            for (int t = k - 1; t >= 0; --t) {
+                int len = rest / step[t];
+                rest %= step[t];
+                int p = start[t] + len;
+                if (t + 1 < k && p != end[t]) done = false;
+                from[t] = len ? min(n, p + gap - 1) : p;
+            }
+            @READOUT@
+            // 左詰めで実際に到達した境界と、固定した境界が一致したときだけ数える。
+            if (done) ans += ways;
+            for (int c = 0; c < sigma; ++c) {
+                int dest = 0;
+                for (int t = 0; t < k; ++t) {
+                    int p = next[from[t]][c];
+                    if (p >= end[t]) {
+                        dest = 0;
+                        break;
+                    }
+                    dest += step[t] * (p + 1 - start[t]);
+                }
+                if (!dest) continue;
+                @PUSH@
+            }
+        }
+    };
+    split(split, 0, 0);
+    return @ANSWER@;
+}

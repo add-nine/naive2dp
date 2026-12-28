@@ -1,0 +1,51 @@
+Answer solve(const Input& x){
+    constexpr int base=$B;
+    constexpr array<long long,base> weight={$W};
+    int n=x.$N;
+    auto choices=[&](int i){return array<long long,$R>{$ROW};};
+
+    // どの接頭辞でも繰り上がり 0 を問い合わせる。必要な値を後ろから列挙して併合する。
+    vector<vector<int>> need(n+1);
+    need[n]={0};
+    vector<int> row,extra;
+    for(int i=n-1;i>=0;--i){
+        row.assign(1,0);
+        for(auto v:choices(i)){
+            extra.clear();
+            int j=0;
+            for(int c:need[i+1]){
+                int q=(c+v)/base;
+                while(j<int(row.size()) && row[j]<q)extra.push_back(row[j++]);
+                if(j<int(row.size()) && row[j]==q)++j;
+                if(extra.empty() || extra.back()!=q)extra.push_back(q);
+            }
+            extra.insert(extra.end(),row.begin()+j,row.end());
+            row.swap(extra);
+        }
+        need[i]=row;
+    }
+
+    // 先頭の桁からあふれた分を精算する。
+    vector<long long> dp;
+    for(int c:need[0]){
+        long long y=0;
+        for(;c;c/=base)y+=weight[c%base];
+        dp.push_back(y);
+    }
+    Answer ans;
+    for(int i=0;i<n;++i){
+        // 繰り上がりを昇順に見ると参照先も単調に進む。
+        vector<long long> next(need[i+1].size(),$EXTREME);
+        for(auto v:choices(i)){
+            int j=0;
+            for(int a=0;a<int(next.size());++a){
+                long long y=need[i+1][a]+v;
+                while(need[i][j]<y/base)++j;
+                next[a]=$BETTER(next[a],dp[j]+weight[y%base]);
+            }
+        }
+        dp.swap(next);
+        ans.push_back(dp[0]);
+    }
+    return ans;
+}

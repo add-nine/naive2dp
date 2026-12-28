@@ -9,6 +9,39 @@ from flow_plan import invariant, lifted, limit, machine, safe_items
 from flow_projection import linear
 
 
+def accumulate(how, dst, v, mod=0):
+    if how == "count":
+        if mod:
+            return f"{dst}=(long long)(((__int128){dst}+({v}))%{mod});"
+        return f"{dst}+=({v});"
+    if how == "any":
+        return f"{dst}|=bool({v});"
+    return f"{dst}={how}<long long>({dst},{v});"
+
+
+def missing(how):
+    return {"min": "LLONG_MAX", "max": "LLONG_MIN"}.get(how, "0")
+
+
+def residue_fold(how, m):
+    """Combine one independent factor with the optimal cost per residue."""
+    nil = missing(how)
+    return f"""
+    // 選択肢を一組ずつ取り込み、同じ余りなら最適な費用だけを残す。
+    auto combine = [&](const auto& costs, int shift, int step){{
+        array<long long,{m}> next;
+        next.fill({nil});
+        for(int r=0;r<{m};++r) if(dp[r]!={nil}){{
+            for(int t=0;t<(int)costs.size();++t) if(costs[t]!={nil}){{
+                int to=(r+shift+step*t)%{m};
+                {accumulate(how, "next[to]", "dp[r]+costs[t]")}
+            }}
+        }}
+        dp=next;
+    }};
+    """
+
+
 def narrow(interval, term, guards, s, l, env):
     lo, hi = interval
     for g in guards:
@@ -197,16 +230,7 @@ def rolling(ir, s, l, form=None):
         if q == "q":
             decode += f"q/={hi - lo + 1};"
     how = ir.reduction
-    infinity = {"min": "LLONG_MAX", "max": "LLONG_MIN"}.get(direction, "0")
-
-    def reduce(dst, v, how=how):
-        if how == "count":
-            if mod:
-                return f"{dst}=(long long)(((__int128){dst}+({v}))%{mod});"
-            return f"{dst}+=({v});"
-        if how == "any":
-            return f"{dst}|=bool({v});"
-        return f"{dst}={how}<long long>({dst},{v});"
+    infinity = missing(direction)
 
     pre = " && ".join(map(cpp, ir.preconditions))
     transitions = ""
@@ -254,7 +278,7 @@ def rolling(ir, s, l, form=None):
         v = cpp(e.dest[score]) if score is not None else "ways"
         index = encode(dest)
         guard = f"if({enabled})" if enabled != "true" else ""
-        update = f"auto& dst=next[{index}];{reduce('dst', v, direction)}"
+        update = f"auto& dst=next[{index}];{accumulate(direction, 'dst', v, mod)}"
         if prepare:
             update = f"{prepare}{{{update}}}"
         transitions += f"{loop}{guard}{{{update}}}"
@@ -262,7 +286,7 @@ def rolling(ir, s, l, form=None):
     if how == "count":
         payoff = f"{'(__int128)' if mod else ''}ways*({payoff})"
     accept = " && ".join(map(cpp, ir.accept))
-    readout = reduce("ans", payoff)
+    readout = accumulate(how, "ans", payoff, mod)
     if accept:
         readout = f"if({accept}){{{readout}}}"
     if ir.each:

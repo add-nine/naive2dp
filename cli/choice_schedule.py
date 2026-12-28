@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from choice_ir import bounds, cpp, op, subst
 from indexed import Plan
+from series_product import product_tree
 
 
 def alternatives(model, s):
@@ -83,23 +84,16 @@ def emit(model):
         }}
         """
     if model.schedule.schedule == "choice-convolution":
+        leaf = f"""int i=l;
+        vector<Mint> f(({yes})+1);
+        f[0]++;
+        f.back()++;"""
         return f"""
         #include <atcoder/convolution>
         Answer solve(const Input& x){{
             // 位置ごとの二択を多項式に変換し、積の指定された次数を読む。
             using Mint=atcoder::modint998244353;
-            auto product=[&](auto&& self,int l,int r)->vector<Mint>{{
-                if(l==r)return {{1}};
-                if(l+1==r){{
-                    int i=l;
-                    vector<Mint> f(({yes})+1);
-                    f[0]++;
-                    f.back()++;
-                    return f;
-                }}
-                int m=(l+r)/2;
-                return atcoder::convolution(self(self,l,m),self(self,m,r));
-            }};
+            {product_tree(leaf)}
             auto ways=product(product,0,{n});
             long long k={k};
             return 0<=k && k<(long long)ways.size()?ways[k].val():0;

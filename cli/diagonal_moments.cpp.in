@@ -1,0 +1,65 @@
+#include <atcoder/convolution>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    constexpr int r=$R;
+    int t=x.$T;
+    array<long long,r> start={$START};
+    const array<Mint,r> weight={$WEIGHTS};
+    const Mint scale=$SCALE;
+    array<int,r> offset;
+    long long low=*min_element(start.begin(),start.end());
+    for(int i=0;i<r;++i){
+        long long diff=start[i]-low;
+        if(diff%$STRIDE || diff/$STRIDE>t)return 0;
+        offset[i]=diff/$STRIDE;
+    }
+    Mint ratio=1;
+    for(Mint w:weight)ratio*=w;
+    vector<Mint> inv(2*t+2),fac(t+1,1),ifac(t+1,1);
+    inv[1]=1;
+    for(int i=2;i<=2*t;++i)inv[i]=-Mint(Mint::mod()/i)*inv[Mint::mod()%i];
+    for(int i=1;i<=t;++i){
+        fac[i]=fac[i-1]*i;
+        ifac[i]=ifac[i-1]*inv[i];
+    }
+    auto diagonal=[&](array<int,r> d){
+        // 初めて全員の範囲が重なる時刻には、合流できる場所が一つだけある。
+        int h=*max_element(d.begin(),d.end());
+        Mint initial=1;
+        for(int i=0;i<r;++i)
+            initial*=fac[h]*ifac[d[i]]*ifac[h-d[i]]*weight[i].pow(h-d[i]);
+        vector<Mint> a(t+1);
+        Mint factor=scale.pow(h);
+        a[h]=initial*factor;
+
+        // 合流点 k について、基底 1, k-d[0], (k-d[0])(k-d[1]), ... で重み付き和を持つ。
+        array<Mint,r> moment;
+        moment[0]=initial;
+        for(int j=1;j<r;++j)moment[j]=moment[j-1]*(h-d[j-1]);
+        for(int n=h+1;n<=t;++n){
+            for(int i=0;i<r;++i){
+                // 一人だけ歩数を増やす。残りの人の上端からの距離の積を同じ基底に展開する。
+                array<Mint,r> c{1};
+                int degree=0;
+                for(int j=0;j<r;++j)if(j!=i){
+                    int upper=d[j]+n-(j>i);
+                    for(int k=++degree;k>0;--k)c[k]=c[k]*(upper-d[k])-c[k-1];
+                    c[0]*=upper-d[0];
+                }
+                // 二項係数の隣接比を用いて最高次の和を求め、下の次数へ順に戻す。
+                Mint v=0;
+                for(int j=0;j<r;++j)v+=c[j]*moment[j];
+                v*=ratio*n;
+                for(int j=r-1;j>=0;--j){
+                    v=(v+n*moment[j])*inv[n+d[i]-d[j]];
+                    moment[j]=v;
+                }
+            }
+            factor*=scale;
+            a[n]=moment[0]*factor;
+        }
+        return a;
+    };
+    auto a=diagonal(offset);
+    $EXTRACT
+}

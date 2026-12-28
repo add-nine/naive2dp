@@ -14,7 +14,7 @@ from pathlib import Path
 
 import console
 from backend import oracle_source, synthesize
-from challenges import boundaries, literals
+from challenges import boundaries, interval_sums, literals
 from contract import Failure, Schema, load_yaml, require
 from frontend import source_hints
 from process import (
@@ -227,12 +227,61 @@ def samples(schema, directory):
             text = path.with_suffix(".out").read_text()
             if schema.witness:
                 answers = text.splitlines()
+            elif schema.kind == "rows" and "height" in schema.output:
+                lines = text.splitlines()
+                answers = []
+                offset = 0
+                for obj in objects:
+                    end = offset + obj[schema.output["height"]]
+                    answers.append("\n".join(lines[offset:end]))
+                    offset = end
+                require(offset == len(lines), "wrong total number of rows")
             else:
                 tokens = iter(text.split())
                 answers = []
                 for obj in objects:
                     k = schema.answer_size(obj)
-                    answers.append(" ".join(next(tokens, "") for _ in range(k)))
+                    if schema.target:
+                        label = next(tokens, "")
+                        if label == schema.output["failure"]:
+                            answers.append(label)
+                        else:
+                            count = k if schema.output["success"] else k - 1
+                            answers.append(" ".join([label] + [next(tokens, "") for _ in range(count)]))
+                    elif schema.kind == "string" and schema.labels:
+                        label = next(tokens, "")
+                        answers.append(label if label == schema.labels[0] else label + " " + next(tokens, ""))
+                    elif schema.kind == "rows":
+                        first = next(tokens, "")
+                        w = schema.output["width"]
+                        width = w if type(w) is int else obj[w]
+                        require(
+                            first.isascii()
+                            and first.isdecimal()
+                            and len(first) <= 19
+                            and int(first) * width <= len(text),
+                            "invalid row count",
+                        )
+                        answers.append(
+                            "\n".join(
+                                [
+                                    first,
+                                    *(
+                                        " ".join(next(tokens, "") for _ in range(width))
+                                        for _ in range(int(first))
+                                    ),
+                                ]
+                            )
+                        )
+                    elif schema.kind == "indices":
+                        first = next(tokens, "")
+                        require(
+                            first.isascii() and first.isdecimal() and len(first) <= 19 and int(first) < k,
+                            "invalid index count",
+                        )
+                        answers.append(" ".join([first, *(next(tokens, "") for _ in range(int(first)))]))
+                    else:
+                        answers.append(" ".join(next(tokens, "") for _ in range(k)))
                 require(next(tokens, None) is None, "extra output tokens")
             require(len(objects) == len(answers), "wrong output case count")
             tests.extend((obj, schema.answer(y, obj)) for obj, y in zip(objects, answers, strict=True))
@@ -344,7 +393,7 @@ class Session:
         self.log("build", target=name)
         try:
             binary = build(source, name, self.args.analyze and name == "oracle")
-            if sys.platform == "darwin" and name in ("oracle", "continuation"):
+            if sys.platform == "darwin" and name in ("oracle", "continuation", "image", "calls"):
                 # First launch may include macOS binary assessment. No query is made.
                 execute([binary], "", 3.0, self.args.memory, "Oracle")
             return binary
@@ -393,7 +442,7 @@ class Session:
     def compare(self, obj, expected, reduce=True, diagnose=None):
         self.current = obj
         actual = self.run_solver(obj)
-        if self.schema.same(expected, actual):
+        if self.schema.agrees(obj, expected, actual):
             return
         if diagnose is not None:
             predicted = diagnose(obj)
@@ -413,7 +462,7 @@ class Session:
                         return self.fail_reduction()
                     y = self.oracle.ask(item)
                     got = self.run_solver(item)
-                    if not self.schema.same(y, got):
+                    if not self.schema.agrees(item, y, got):
                         obj, expected, actual = item, y, got
                         break
                 else:
@@ -438,7 +487,7 @@ class Session:
             # check the compiled submission alone and fail closed on mismatch.
             if model is not None and training.within_small(obj):
                 actual = model.evaluate(obj)
-                if not self.schema.same(expected, actual):
+                if not self.schema.agrees(obj, expected, actual):
                     self.counterexample(obj, expected, actual, "IRMismatch")
                     raise Failure("VerificationFailed", "IR disagrees with verification input")
             diagnose = getattr(model, "bounded_evaluate", None) if not training.within_small(obj) else None
@@ -482,9 +531,12 @@ class Session:
             raise Failure("InsufficientObservations", "no unused test input")
         # These are additional checks, not a replacement for random holdouts.
         structured = 0
+        holdouts = getattr(model, "holdouts", None)
         for obj in chain(
+            holdouts(training, self.args.seed ^ 0x394FA) if holdouts else (),
             literals(self.schema, self.args.source.read_text()),
             boundaries(self.schema, self.args.seed),
+            interval_sums(self.schema, self.args.seed),
         ):
             text = self.schema.encode(obj)
             if text in seen:
@@ -553,13 +605,14 @@ class Session:
             from flow import analyze as analyze_flow
 
             fragment = strip_header(args.source.read_text())
+            args.fragment = fragment
             args.choice = read(schema, fragment)
             args.flow = analyze_flow(schema, fragment, self.report.setdefault("source_flow", {}))
         if schema.function == "naive" and args.command == "derive" and (args.analyze or "&&" in source):
             from layered import detect
             from recursive_ir import analyze
 
-            original = strip_header(args.source.read_text())
+            original = args.fragment
             args.recursion = analyze(schema, original)
             args.layered = detect(schema, original)
         if schema.function == "step":
@@ -591,6 +644,17 @@ class Session:
             args.memory,
             worker=use_worker,
         )
+        if schema.scored:
+            from constructions import ScoreJudge
+
+            judge = ScoreJudge(self.oracle)
+            schema.compare_scores = judge.same
+            self.oracle.judge = judge
+            self.report["evidence"]["comparison"] = (
+                "permutation validity, target score and agreement on feasibility"
+                if schema.target
+                else "permutation validity and score equality"
+            )
         if meta["kind"] != "yaml" and not args.no_profile and args.command != "replay":
             with self.oracle.batch():
                 self.report["profile"] = profile(schema, self.oracle, args, meta, binary_hash)
@@ -612,7 +676,7 @@ class Session:
                 continue
             self.current = obj
             actual = self.oracle.ask(obj, fresh=True)
-            if not schema.same(actual, y):
+            if not schema.agrees(obj, actual, y):
                 self.counterexample(obj, y, actual, "SampleMismatch")
                 raise Failure("VerificationFailed", "oracle failed sample")
             tested += 1
@@ -648,13 +712,13 @@ class Session:
                 observed = self.oracle.ask(obj, fresh=True)
                 self.report["oracle"] = observed
             if case["reason"] == "SampleMismatch":
-                if not schema.same(observed, case["expected"]):
+                if not schema.agrees(obj, observed, case["expected"]):
                     raise Failure("VerificationFailed", "sample mismatch reproduced")
                 return
             if case["reason"] == "IRMismatch":
                 # Do not report a successful solver replay for a rejected IR.
                 self.report["recorded_ir"] = case["actual"]
-                if not schema.same(observed, case["actual"]):
+                if not schema.agrees(obj, observed, case["actual"]):
                     raise Failure(
                         "VerificationFailed",
                         "recorded IR prediction disagrees with oracle",

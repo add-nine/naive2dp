@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass, replace
 
 from continuations import NAME, Unsupported, check
-from recursive_ir import Parser, cpp, extract, literal, number
+from recursive_ir import Parser, cpp, extract, literal, memo_map, number
 
 
 class StepParser(Parser):
@@ -18,7 +18,7 @@ class StepParser(Parser):
             a = self.arguments(")")
             check(len(a) == 2)
             return (op, *a)
-        if self.head in ("abs", "int", "popcount"):
+        if self.head in ("abs", "int", "popcount", "n2_inverse"):
             op = self.take()
             self.need("(")
             value = self.expr()
@@ -128,7 +128,11 @@ def normalized(schema, f):
     expr = rf"int \( {f.input} \. ({NAME}) \. size \( \) \)"
     body = re.sub(expr, size, f.body)
     body = re.sub(rf"int \( (?:std :: )?ssize \( {f.input} \. ({NAME}) \) \)", size, body)
-    body = re.sub(rf"(long long {NAME} = -? ?[0-9]+(?:LL)?) , ({NAME} = )", r"\1 ; long long \2", body)
+    body = re.sub(
+        rf"(long long {NAME} = (?:LLONG_MAX|LLONG_MIN|-? ?[0-9]+(?:LL)?)) , ({NAME} = )",
+        r"\1 ; long long \2",
+        body,
+    )
     return replace(f, body=body)
 
 
@@ -195,7 +199,9 @@ def constant_prefix(f):
 class Step:
     """Collect guarded edges, including those in short-circuit expressions."""
 
-    def __init__(self, schema, f, constants, body):
+    def __init__(self, schema, f, constants, body, *, positive_array=None, positive_sum=None):
+        self.positive_sum = positive_sum
+        self.positive_array = positive_array
         self.schema = schema
         self.f = f
         self.keys = tuple(k for _, k in f.params)
@@ -230,7 +236,12 @@ class Step:
             check(not any(map(has_child, values)))
             self.edges.append(Invocation(tuple(replace_names(x, aliases) for x in values), guards))
         elif op == "at":
-            check(values[0] in self.inputs or isinstance(values[0], str) and values[0].startswith('"'))
+            check(
+                values[0] == self.positive_array
+                or values[0] in self.inputs
+                or isinstance(values[0], str)
+                and values[0].startswith('"')
+            )
             index = replace_names(values[1], aliases)
             self.reads.add((values[0], index))
             self.accesses.append((values[0], index, guards))
@@ -238,9 +249,15 @@ class Step:
             raise Unsupported
         elif op in ("/", "%", "<<", ">>"):
             divisor = replace_names(values[1], aliases)
-            if op == "/" and isinstance(divisor, tuple) and divisor[:2] == ("gcd", values[0]):
+            if op == "/" and divisor == self.positive_sum:
+                pass
+            elif op == "/" and isinstance(divisor, tuple) and divisor[:2] == ("gcd", values[0]):
                 check(literal(divisor[2]) and 0 < number(divisor[2]) <= 64)
-            elif op in ("/", "%") and divisor in self.positive:
+            elif op in ("/", "%") and (
+                divisor in self.positive
+                or isinstance(divisor, tuple)
+                and divisor[:2] == ("at", self.positive_array)
+            ):
                 pass
             else:
                 check(
@@ -275,6 +292,8 @@ class Step:
                 self.read(args[2], local, aliases, guards)
                 self.bound.add(args[1])
                 local.add(args[1])
+                if self.positive_array and args[0] == "auto" and not has_child(args[2]):
+                    aliases[args[1]] = replace_names(args[2], aliases)
                 if args[0] == "long long" and args[2] == "1":
                     self.positive[args[1]] = 1
             elif op == "unpack":
@@ -288,6 +307,11 @@ class Step:
                     aliases[name] = ("field", args[1], attr)
                 self.bound.update(args[0])
                 local.update(args[0])
+            elif op == "join":
+                names, _, _, inner = args
+                check(not set(names) & self.bound)
+                self.bound.update(names)
+                self.visit(inner, local | set(names), {**aliases, **{k: k for k in names}}, guards)
             elif op == "bucket":
                 key, vertex, limits, inner = args
                 check(key not in self.bound and vertex in self.keys)
@@ -337,30 +361,22 @@ def contains(t, value):
 
 def uncached(f):
     """Remove only lookups and stores keyed by every argument in declaration order."""
+    f, _ = memo_map(f)
     if len(f.params) != 2 or not f.prefix:
         return f
-    (a, x), (b, y) = f.params
-    m = re.fullmatch(rf"map < pair < {a} , {b} > , {f.result} > ({NAME}) ;", f.prefix)
-    if m:
-        table = m[1]
-        key = f"{{ {x} , {y} }}"
-        guard = f"if ( {table} . count ( {key} ) ) return {table} [ {key} ] ; "
-        store = f"return {table} [ {key} ] = "
-        check(guard in f.body and store in f.body)
-        body = f.body.replace(guard, "", 1).replace(store, "return ", 1)
-    else:
-        m = re.fullmatch(
-            rf"vector ({NAME}) \( {f.input} \. ({NAME}) \+ 1 , vector < {f.result} > \( {f.input} \. ({NAME}) \+ 1 , - 1 \) \) ;",
-            f.prefix,
-        )
-        if not m:
-            return f
-        table = m[1]
-        match = re.search(
-            rf"auto & ({NAME}) = {table} \[ {x} \] \[ {y} \] ; if \( \1 >= 0 \) return \1 ; \1 = 0 ;",
-            f.body,
-        )
-        check(match)
-        body = f.body.replace(match[0], f"{f.result} {match[1]} = 0 ;", 1)
+    (_, x), (_, y) = f.params
+    m = re.fullmatch(
+        rf"vector ({NAME}) \( {f.input} \. ({NAME}) \+ 1 , vector < {f.result} > \( {f.input} \. ({NAME}) \+ 1 , - 1 \) \) ;",
+        f.prefix,
+    )
+    if not m:
+        return f
+    table = m[1]
+    match = re.search(
+        rf"auto & ({NAME}) = {table} \[ {x} \] \[ {y} \] ; if \( \1 >= 0 \) return \1 ; \1 = 0 ;",
+        f.body,
+    )
+    check(match)
+    body = f.body.replace(match[0], f"{f.result} {match[1]} = 0 ;", 1)
     check(not re.search(rf"\b{table}\b", body))
     return replace(f, prefix="", body=body)

@@ -6,6 +6,7 @@ import random
 def boundaries(schema, seed):
     """Exercise equal keys, one exceptional position and both orders at the size limit."""
     rng = random.Random(seed ^ 0x67C9E2)
+    yield from crossed_bounds(schema, seed)
     # Change entire records together. Never detach columns from their constraints.
     for i in range(8):
         obj = schema.draw(rng, i + 3, size=2**63)
@@ -33,6 +34,26 @@ def boundaries(schema, seed):
             obj[key] = "".join(seq) if kind == "string" else seq
         if schema.within_small(obj) and schema.domain.legal(obj):
             yield obj
+
+
+def crossed_bounds(schema, seed):
+    """Vary the scalar independently of the column, retaining its value constraints."""
+    from identify import valid_probe
+
+    layout = schema.integer_sequence(1, constraints=("distinct", "increasing", "le"))
+    if not layout or not layout[2] or schema.exponential:
+        return
+    n, _, (param,) = layout
+    low, high = schema.small_bounds(n)
+    rng = random.Random(seed)
+    for size in dict.fromkeys((min(high, max(low, 2)), high)):
+        a, b = (schema.draw(rng, trial, size=size) for trial in (0, 1))
+        if a[n] != b[n] or a[param] == b[param]:
+            continue
+        for base, other in ((a, b), (b, a)):
+            point = {**base, param: other[param]}
+            if valid_probe(schema, point):
+                yield point
 
 
 def literals(schema, source):
@@ -66,3 +87,53 @@ def literals(schema, source):
                 yield obj
             if len(offered) >= 24:
                 return
+
+
+def sum_witness(left, right, kl, kr, length):
+    """Shortest nonempty interval whose sum can be in [kl, kr]."""
+    lo, hi = 1, length
+    # For a width w all integers between w*left and w*right occur.
+    for a, b in ((left, kr), (-right, -kl)):
+        if a > 0:
+            hi = min(hi, b // a)
+        elif a < 0:
+            lo = max(lo, -(b // -a))
+        elif b < 0:
+            return None
+    if lo <= hi:
+        return lo, max(kl, lo * left)
+    return None
+
+
+def interval_sums(schema, seed):
+    """Put a segment of a prescribed sum inside independently drawn arrays."""
+    if schema.exponential or not (layout := schema.integer_sequence(1)):
+        return
+    n, key, params = layout
+    if not params:
+        return
+    (param,) = params
+    low, high = schema.small_bounds(n)
+    high = min(high, 16)
+    left, right = schema.small_bounds(key + "[$i]")
+    kl, kr = schema.small_bounds(param)
+    if low > high or not (witness := sum_witness(left, right, kl, kr, high)):
+        return
+    rng = random.Random(seed ^ 0x7DE3)
+    first, _ = witness
+    for width in dict.fromkeys((first, first + 1, high // 2, high)):
+        if not 1 <= width <= high:
+            continue
+        a, b = max(width * left, kl), min(width * right, kr)
+        if b < a:
+            continue
+        size = max(low, min(high, width + 2))
+        obj = schema.draw(rng, 4, size=size)
+        offset = rng.randrange(size - width + 1)
+        target = obj[param] = rng.randint(a, b)
+        for i in range(width):
+            rest = width - i - 1
+            value = rng.randint(max(left, target - rest * right), min(right, target - rest * left))
+            obj[key][offset + i] = value
+            target -= value
+        yield obj

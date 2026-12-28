@@ -1,0 +1,32 @@
+#include <atcoder/segtree>
+@HEADER
+Matrix combine(Matrix a,Matrix b){
+    Matrix c;
+    for(int i=0;i<dim;++i){
+        c[i].fill(inf);
+        for(int k=0;k<dim;++k)
+            for(int j=0;j<dim;++j)c[i][j]=min(c[i][j],a[i][k]+b[k][j]);
+    }
+    return c;
+}
+Matrix leaf(long long v){
+    Matrix a;
+    for(auto& row:a)row.fill(inf);
+    transitions(v,[&](int i,int j,long long w){a[i][j]=min(a[i][j],w);});
+    return a;
+}
+Answer solve(const Input& x){
+    vector<Matrix> a;
+    for(auto v:x.$ROW)a.push_back(leaf(v));
+    // 一点を書き換えた後、全区間の遷移から終状態までの最小費用を読む。
+    atcoder::segtree<Matrix,combine,unit_matrix> tree(a);
+    Answer ans;
+    for(auto op:x.$OPS){
+        tree.set(op.$I-1,leaf(op.$V));
+        auto all=tree.all_prod();
+        long long best=inf;
+        for(int j=0;j<dim;++j)if(!finish[j])best=min(best,all[0][j]);
+        ans.push_back(best);
+    }
+    return ans;
+}

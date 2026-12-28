@@ -1,0 +1,56 @@
+#include <atcoder/dsu>
+Answer solve(const Input& x){
+    int n=x.@ARRAY.size();
+    vector<int> pos(n),order;
+    for(int i=0;i<n;++i){
+        int v=x.@ARRAY[@IDX]-@BASE;
+        pos[@KEY]=i;
+    }
+    // 各時点の向きと反対向きを別の頂点で表す。
+    atcoder::dsu uf(4*n);
+    auto tie_events=[&](int a,int b,int parity){
+        if(parity<0)return;
+        uf.merge(2*a,2*b+parity);
+        uf.merge(2*a+1,2*b+1-parity);
+    };
+    set<int> live,ends;
+    int j=0;
+    for(int i=0;i<n;++i){
+        int v=pos[i];
+        while(j<=v){
+            order.push_back(j);
+            live.insert(j);
+            ends.insert(j++);
+        }
+        order.push_back(v+n);
+        auto it=live.find(v);
+        tie_events(v,v+n,it==live.begin()?@OUTER:@INNER);
+        // 交差する区間の始点をまとめる。既に同じ向きなら右端だけを使う。
+        int last=*ends.rbegin();
+        if(last>v){
+            tie_events(v+n,last,@CROSS);
+            auto e=ends.upper_bound(v);
+            while(*e<last){
+                tie_events(v+n,*e,@CROSS);
+                e=ends.erase(e);
+            }
+        }
+        if(ends.erase(v) && it!=live.begin())ends.insert(*prev(it));
+        live.erase(it);
+    }
+    // 異なる成分の区間は交差しない。新しい成分は直前の向きにそろえる。
+    vector<int> color(4*n,-1);
+    long long count=0;
+    int last=0;
+    for(int v:order){
+        int a=uf.leader(2*v),b=uf.leader(2*v+1);
+        if(a==b)return @CONFLICT;
+        if(color[a]<0){
+            color[a]=last;
+            color[b]=1-last;
+        }
+        count+=last!=color[a];
+        last=color[a];
+    }
+    return count*@PRICE;
+}

@@ -5,16 +5,18 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+from call_graph import discover as call_models
 from checker import check_control
 from contract import Failure, require
-from decompose import Sum
+from decompose import Composition
+from image_trace import observe
 from indexed import NoSchedule
 from kernels import Kernel, indexed_portfolio
 from process import ROOT, execute, formatted, toolchain
 from profiling import training_schemas
 from project import oracle_call, oracle_header
 from rewrites import obligations
-from search import search
+from search import choose, search
 
 HERE = ROOT / "cli"
 MAIN = """
@@ -71,12 +73,34 @@ def oracle_source(schema, source, *, manual=False, worker=False):
             """int main(int argc, char** argv) {
     if (argc == 3) n2dp_oracle::serve(atoi(argv[1]), atoi(argv[2]));""",
         )
+    if schema.scored and not manual:
+        # Score only permutations checked on the Python side. The same
+        # executable and source are used for enumeration and evaluation.
+        check = """
+        if(argc==2 && string_view(argv[1])=="--score"){
+            int count;
+            cin>>count;
+            while(count--){
+                Answer p(x.@LENGTH);
+                for(auto& v:p)if(!(cin>>v))return 1;
+                using T=decltype(score(as_const(x),as_const(p)));
+                static_assert(is_integral_v<T> && is_signed_v<T> && sizeof(T)<=8,
+                              "score must return a signed integer of at most 64 bits");
+                cout<<static_cast<long long>(score(as_const(x),as_const(p)))<<'\\n';
+            }
+            return 0;
+        }
+        """.replace("@LENGTH", schema.output["length"])
+        main = main.replace("int main() {", "int main(int argc, char** argv) {").replace(
+            "print_answer(solve(x));", check + "print_answer(solve(x));"
+        )
     return header + source + "\n" + main.replace("solve(x)", oracle_call(schema))
 
 
 def scalar_adapter(schema, source, args):
     if (
         schema.labels
+        or schema.missing is not None
         or schema.domain.cases
         or schema.domain.constraints
         or schema.shifted
@@ -160,7 +184,7 @@ def from_source(schema, source, oracle, args, log, compile_unit, report, attempt
                 set(),
             )
 
-    traced = attempt(discover, schema, source, oracle, args, log, compile_unit) if args.analyze else None
+    traced = attempt(discover, schema, source, oracle, args, log, compile_unit)
     if traced:
         model, plan, probe = traced
         report.update(
@@ -202,7 +226,7 @@ def from_source(schema, source, oracle, args, log, compile_unit, report, attempt
 
 
 def check_rewrites(model, plan, report, path=()):
-    if isinstance(model, Sum):
+    if isinstance(model, Composition):
         for i, (child, child_plan) in enumerate(model.children, 1):
             check_rewrites(child, child_plan, report, (*path, i))
         return
@@ -236,6 +260,12 @@ def emit(schema, result, report):
     model, plan, seen = result
     report.update(model=model.describe(), plan=asdict(plan))
     topology = report["model"].get("topology")
+    if topology == "ranked gaps" and model.mod:
+        report["assistance_level"] = "O1"
+        report["evidence"]["proof_scope"].append("explicit modulus in the rank column only")
+    if topology == "image":
+        report["assistance_level"] = "O1"
+        report["evidence"]["proof_scope"].append("image equality on traced inputs only")
     if topology in ("choice", "guarded-flow"):
         report["assistance_level"] = "O1"
         report["local_checks"] = [
@@ -298,7 +328,71 @@ def native(schema, source, oracle, args, log, compile_unit, report, infeasible):
     return cpp, None, observed
 
 
+def instruments(schema, source):
+    """Import an observer only when its input representation may be present."""
+    if "set" in source and any(r["kind"] == "ballot" for r in schema.domain.constraints):
+        from image_bounds import observe as bounds
+
+        yield bounds, "interval equality only for the observed finite images"
+    if (
+        ("while" in source or schema.lengths or any(t["kind"] == "prime" for t in schema.domain.constraints))
+        and "vector" in source
+        and "&&" in source
+    ):
+        from word_layers import observe as layers
+
+        yield layers, "word transitions or terminal contributions on the instrumented inputs only"
+    if schema.kind == "modular" and schema.lengths and "vector" in source and "&&" in source:
+        from support_game import observe as support
+
+        yield support, "decision diagram for the inferred pointwise moves on finite sets only"
+    if "string" in source and "&&" in source:
+        from game_values import observe as games
+
+        yield games, "game values of the recovered local move graph only"
+    if "next_permutation" in source:
+        from permutation_observations import observe as permutations
+
+        yield permutations, "individual permutation increments on traced inputs only"
+    if "<<" in source and (
+        not schema.lengths or any(r["kind"] == "permutation" for r in schema.domain.constraints)
+    ):
+        from mask_observations import observe as masks
+
+        yield masks, "subset transitions or increments on traced inputs only"
+
+
 def synthesize(schema, source, oracle, args, log, compile_unit, report, *, witnesses=()):
+    if schema.output.get("any_witness"):
+        from witness_blocks import observe as blocks
+
+        candidates = (
+            []
+            if witnesses
+            else blocks(
+                schema, oracle, getattr(args, "fragment", source), compile_unit, oracle_source, report, log
+            )
+        )
+        if not candidates:
+            raise Failure("GrammarExhausted", "could not verify a witness for each parameter")
+        result = choose(schema, candidates, args, log, set(oracle.observed))
+        if not result:
+            raise Failure("ProductionTooLarge", "witness table exceeds the declared resource limit")
+        report["assistance_level"] = "O1"
+        report["evidence"]["proof_scope"].append(
+            "independent predicate on selected permutations only; the full enumeration order is not preserved"
+        )
+        return emit(schema, result, report)
+    if schema.scored:
+        from constructions import infer_permutations
+
+        candidates = infer_permutations(schema, oracle, args.seed, log)
+        if not candidates:
+            raise Failure("GrammarExhausted", "no permutation rule matched the observed scores")
+        result = choose(schema, candidates, args, log, set(oracle.observed))
+        if not result:
+            raise Failure("ProductionTooLarge", "permutation plan exceeds the declared resource limit")
+        return emit(schema, result, report)
     if schema.function == "step":
         report.update(
             assistance_level="O2",
@@ -326,7 +420,11 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report, *, witne
 
     # Source-level transformations cannot use projected oracle replies.
     # After a refutation, work from the observed answers instead.
-    if not witnesses and (args.analyze or getattr(args, "recursion", None) or getattr(args, "layered", None)):
+    # The local continuation parser does not need compiler hints. It can
+    # handle short-circuiting bodies outside the expression grammar.
+    if not witnesses and (
+        args.analyze or "&&" in source or getattr(args, "recursion", None) or getattr(args, "layered", None)
+    ):
         candidate = attempt(
             from_source,
             schema,
@@ -341,11 +439,26 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report, *, witne
         if candidate:
             return candidate
 
+    if not witnesses:
+        for observe_source, scope in instruments(schema, source):
+            families = observe_source(
+                schema, oracle, getattr(args, "fragment", source), compile_unit, oracle_source, report, log
+            )
+            if families and (selected := choose(schema, families, args, log, set(oracle.observed))):
+                report["assistance_level"] = "O1"
+                report["evidence"]["proof_scope"].append(scope)
+                return emit(schema, selected, report)
+
     extra = (
         [] if schema.shifted else indexed_portfolio(schema, source, args, oracle, compile_unit, log, report)
     )
+    images = []
+    if not witnesses and not schema.shifted:
+        fragment = getattr(args, "fragment", source)
+        images = observe(schema, oracle, fragment, compile_unit, oracle_source, report)
+        extra.extend(images)
     report.pop("training_ranges", None)
-    windows = training_schemas(schema) if "profile" in report and not witnesses else (schema,)
+    windows = training_schemas(schema) if "profile" in report and not (witnesses or images) else (schema,)
     for window in windows:
         if "profile" in report:
             report.setdefault("search_ranges", []).append(window.small)
@@ -374,5 +487,17 @@ def synthesize(schema, source, oracle, args, log, compile_unit, report, *, witne
             if "profile" in report:
                 report["training_ranges"] = window.small
             return emit(schema, found, report)
+
+    if not witnesses and not schema.shifted:
+        models = call_models(schema, oracle, fragment, compile_unit, oracle_source, report)
+        if models:
+            selected = choose(schema, models, args, log, set(oracle.observed))
+            if selected:
+                report["assistance_level"] = "O1"
+                report["evidence"]["proof_scope"].append(
+                    "additive calls and projected transitions on traced inputs only"
+                )
+                return emit(schema, selected, report)
+            infeasible = NoSchedule("call recurrence exceeds production limits")
 
     return native(schema, source, oracle, args, log, compile_unit, report, infeasible)

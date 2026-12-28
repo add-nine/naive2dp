@@ -1,0 +1,92 @@
+#include <atcoder/segtree>
+
+Answer solve(const Input& x) {
+    $traversal
+    $layout
+    constexpr int types=$types;
+    constexpr int change[types]={$change};
+    static constexpr bool pass[types][types]={$passes};
+    vector<int> color(x.$colors.begin(),x.$colors.end());
+    for(int& c:color)c-=$first;
+    vector<long long> weight(x.$weights.begin(),x.$weights.end());
+    // 鎖の各区間について、両端から到達できる重みと反対側まで進めるかを持つ。
+    struct Path {
+        int first,last;
+        long long down,up;
+        bool forward,backward;
+    };
+    auto unit=[]()->Path{return {-1,-1,0,0,false,false};};
+    auto join=[](Path a,Path b)->Path{
+        if(a.first<0)return b;
+        if(b.first<0)return a;
+        bool f=a.forward && pass[a.last][b.first];
+        bool r=b.backward && pass[b.first][a.last];
+        return {a.first,b.last,a.down+(f?b.down:0),b.up+(r?a.up:0),f && b.forward,r && a.backward};
+    };
+    // 鎖から外れる子の寄与は、子の色ごとに合計しておく。
+    vector<array<long long,types>> side(n);
+    auto single=[&](int v)->Path{
+        int c=color[v];
+        long long w=weight[v];
+        for(int j=0;j<types;++j)if(pass[c][j])w+=side[v][j];
+        return {c,c,w,w,true,true};
+    };
+    vector<Path> path(n);
+    vector<long long> total(n);
+    for(int i=n-1;i>=0;--i){
+        int v=order[i],p=parent[v];
+        path[pos[v]]=single(v);
+        total[v]=path[pos[v]].down;
+        int u=heavy[v];
+        if(u>=0 && pass[color[v]][color[u]])total[v]+=total[u];
+        if(p>=0 && heavy[p]!=v)side[p][color[v]]+=total[v];
+    }
+    atcoder::segtree<Path,join,unit> chains(path);
+    auto subtree=[&](int v){return chains.prod(pos[v],finish[head[v]]).down;};
+
+    // 部分木から始め、親側へ進める間だけ鎖とその脇の枝を足す。
+    auto query=[&](int v){
+        long long ans=subtree(v);
+        while(true){
+            int h=head[v];
+            if(h!=v){
+                Path prefix=chains.prod(pos[h],pos[v]);
+                if(!pass[color[v]][prefix.last])break;
+                ans+=prefix.up;
+                if(!prefix.backward)break;
+            }
+            int p=parent[h];
+            if(p<0 || !pass[color[h]][color[p]])break;
+            ans+=subtree(p);
+            if(pass[color[p]][color[h]])ans-=total[h];
+            v=p;
+        }
+        return ans;
+    };
+
+    Answer ans;
+    for(const auto& q:x.$queries){
+        int v=q.$vertex-$base;
+        if(q.$tag==$ask){
+            ans.push_back(query(v));
+            continue;
+        }
+        int old=color[v];
+        if(q.$tag==$set_weight)weight[v] $update q.$amount;
+        else color[v]=change[old];
+
+        // 変更された鎖の先頭だけを親の集計に反映する。
+        while(true){
+            chains.set(pos[v],single(v));
+            int h=head[v],p=parent[h];
+            if(p<0)break;
+            int prev=h==v?old:color[h];
+            side[p][prev]-=total[h];
+            total[h]=subtree(h);
+            side[p][color[h]]+=total[h];
+            v=p;
+            old=color[v];
+        }
+    }
+    return ans;
+}

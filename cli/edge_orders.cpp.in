@@ -1,0 +1,46 @@
+Answer solve(const Input& x){
+    @TRAVERSAL
+    // 二値の結合を変数変換で積と定数に分ける。
+    // 定数を選んだ成分が三頂点以上なら、内部の辺の順序を入れ替えた項が相殺する。
+    constexpr int shift=@SHIFT,constant=@CONST;
+    struct Orders{
+        vector<int> free,chosen;
+        explicit Orders(int size):free(size+1),chosen(size+1){}
+    };
+    // free[i] は先頭 i 本に境界の辺がない順序、chosen[i] は i 本の直後に選んだ辺が来る順序。
+    auto join=[](const Orders& l,const Orders& r){
+        int a=int(l.free.size())-1,b=int(r.free.size())-1;
+        Orders z(a+b);
+        for(int i=0;i<=a;++i)for(int j=0;j<=b;++j){
+            // 二つの順序の混ぜ方が奇数なのは、足し算で繰り上がりがない場合。
+            if(i&j)continue;
+            int u=a-i,v=b-j;
+            if(!(u&v))z.free[i+j]^=l.free[i]&r.free[j];
+            if(u&&!((u-1)&v))z.chosen[i+j]^=l.chosen[i]&r.free[j];
+            if(v&&!(u&(v-1)))z.chosen[i+j]^=l.free[i]&r.chosen[j];
+        }
+        return z;
+    };
+    vector<Orders> dp(n,Orders(0));
+    for(int v:order|views::reverse){
+        Orders row(0);
+        row.free[0]=1;
+        for(int u:g[v])if(parent[u]==v){
+            row=join(row,dp[u]);
+            dp[u]=Orders(0);
+        }
+        int m=row.free.size();
+        Orders out(m);
+        int sum=(x.@LABEL[v]^shift)&row.free[0];
+        for(int i=0;i<m;++i){
+            // 親辺を選ぶ場合は子辺より先に置く。選ばない場合は、既に選んだ子辺だけを数える。
+            out.chosen[i]=row.free[i]&constant;
+            out.free[i]=sum;
+            sum^=row.chosen[i];
+        }
+        if(!v)return out.free[m-1]^(n<=2?shift:0);
+        for(int i=m-2;i>=0;--i)out.free[i]^=out.free[i+1];
+        dp[v]=move(out);
+    }
+    return 0;
+}

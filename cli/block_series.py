@@ -2,11 +2,12 @@
 
 import itertools
 from dataclasses import asdict, dataclass
-from math import gcd, isqrt
+from math import gcd
 
 from history import matches_observations
 from indexed import Plan
 from linear_fit import fit_integer
+from series_product import convolution_plan, product_tree
 
 
 def infer_widths(first, second, mod):
@@ -92,22 +93,8 @@ class BlockProduct:
             ),
         )
 
-        # A truncated product cannot require a transform larger than
-        # twice its requested degree plus one, rounded up to a power of two.
-        width = 1 << (2 * degree).bit_length()
-        if (self.mod - 1) % width or any(self.mod % d == 0 for d in range(2, isqrt(self.mod) + 1)):
-            return
         terms = count * (len(self.coefficients) + 1)
-        cells = 16 * (terms + width)
-        yield Plan(
-            "block-convolution",
-            "O(B P log(B) log(K+1))",
-            6 * terms * count.bit_length() * max(1, degree.bit_length()),
-            cells,
-            4 * cells,
-            "modint",
-            ("the modulus has a root of unity for the largest product",),
-        )
+        yield from convolution_plan("block-convolution", self.mod, count, degree, terms)
 
     def cpp(self, plan):
         width, add, mul = self.growth
@@ -117,19 +104,10 @@ class BlockProduct:
         if fast:
             init = "vector<Mint> widths;"
             step = "widths.emplace_back(size);"
+            leaf = f"""vector<Mint> f{{1}};
+            for(int i=0;i<min(k,{p});++i)f.push_back(coeff[i]*widths[l]);"""
             finish = f"""// 積の次数を k で打ち切りながら、近い大きさの多項式同士を掛ける。
-            auto product=[&](auto&& self,int l,int r)->vector<Mint>{{
-                if(l+1==r){{
-                    vector<Mint> f{{1}};
-                    for(int i=0;i<min(k,{p});++i)f.push_back(coeff[i]*widths[l]);
-                    return f;
-                }}
-                int m=(l+r)/2;
-                auto f=atcoder::convolution(self(self,l,m),self(self,m,r));
-                if(ssize(f)>k+1)f.resize(k+1);
-                return f;
-            }};
-            if(widths.empty())return k==0;
+            {product_tree(leaf, "k")}
             auto f=product(product,0,widths.size());
             return k<ssize(f)?f[k].val():0;"""
         else:

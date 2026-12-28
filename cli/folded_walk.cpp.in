@@ -1,0 +1,41 @@
+Answer solve(const Input& x){
+    long long n=x.@LENGTH;
+    const long long d[]={@GAPS};
+    constexpr int stay=@STAY;
+    // (1 + stay*x + x^2)^t の k 次と k-1 次の係数を組にして求める。
+    auto coeff=[&](auto&& self,long long t,long long k)->pair<int,int>{
+        if(t==0)return {k==0,k==1};
+        auto [a,b]=self(self,t/2,k/2);
+        if(!(t&1)){
+            if(k&1)return {0,a};
+            return {a,0};
+        }
+        if(k&1)return {stay*a,a^b};
+        return {a^b,stay*b};
+    };
+    auto fold=[&](long long period,initializer_list<long long> positions){
+        int res=0;
+        if(period<=2*n/period){
+            // 短い周期では、各ビットの移動を剰余ごとにまとめる。
+            int m=period;
+            vector<unsigned char> dp(m),next(m);
+            dp[0]=1;
+            for(long long b=1;b<=n;b*=2)if(n&b){
+                int k=b%m;
+                for(int i=0;i<m;++i){
+                    next[i]=dp[(i+k)%m]^dp[(i+m-k)%m]^(stay*dp[i]);
+                }
+                dp.swap(next);
+            }
+            for(auto r:positions)res^=dp[r%m];
+        }else{
+            // 長い周期では、到達範囲にある同じ剰余の位置だけを列挙する。
+            for(auto r:positions)for(long long k=(n+r)%period;k<=2*n;k+=period)
+                res^=coeff(coeff,n,k).first;
+        }
+        return res;
+    };
+    int ans=@CONSTANT;
+    @BODY
+    return ans;
+}

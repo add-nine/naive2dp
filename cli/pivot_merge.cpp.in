@@ -1,0 +1,40 @@
+#include <atcoder/segtree>
+
+int smaller(int a,int b){return min(a,b);}
+int infinity(){return 1000000000;}
+
+Answer solve(const Input& x){
+    const auto& s=x.@FIELD;
+    int n=int(s.size()),d=@WIDTH;
+    auto marker=[](char c){return @MARKER;};
+    // 各区間が一つにまとまる条件は、ある位置の両側で余りの和が非負になること。
+    // 左側の条件を満たした候補を記録し、右側の条件で区間の終点を選ぶ。
+    long long result=0;
+    for(int l=0;l<n;){
+        if(!marker(s[l])&&s[l]!=@UNIT){++l;continue;}
+        int end=l,marks=0;
+        while(end<n&&(marker(s[end])||s[end]==@UNIT)){
+            marks+=marker(s[end]);
+            ++end;
+        }
+        if(marks){
+            int offset=d*(marks+1);
+            int width=offset+end-l-marks+1;
+            atcoder::segtree<int,smaller,infinity> cuts(width),open(width);
+            int sum=offset,dp=0;
+            cuts.set(sum,0);
+            int begin=l;
+            for(int i=l;i<=end;++i)if(i==end||marker(s[i])){
+                int cost=cuts.prod(0,sum+1);
+                sum+=i-begin-d;
+                open.set(sum,min(open.get(sum),cost));
+                dp=open.prod(0,sum+1)+1;
+                cuts.set(sum,min(cuts.get(sum),dp));
+                begin=i+1;
+            }
+            result+=@GAIN*(marks+1-dp);
+        }
+        l=end;
+    }
+    return result;
+}

@@ -76,6 +76,10 @@ class RankExtension:
 
 
 def infer_ranks(schema, oracle, seed, log):
+    if schema.kind == "bool":
+        return infer_rank_intervals(schema, oracle, seed, log)
+    if schema.kind == "modular" and (models := infer_decisions(schema, oracle, seed, log)):
+        return models
     shape = schema.integer_sequence()
     if schema.kind != "modular" or not shape:
         return []
@@ -280,3 +284,594 @@ def extensions(schema):
             for weight in ("linear", "square", "presence"):
                 for exclude in (False, True):
                     yield RadixRange(key, k, radix, weight, exclude, mod)
+
+
+@dataclass(frozen=True)
+class OrderedIndices:
+    n: str
+    key: str
+    base: int
+    mod: int
+    inverse: bool
+    triangle: int
+    extreme: int
+    hold: int
+
+    def describe(self):
+        return {"topology": "ordered map", "operator": "filtered prefix sums", **asdict(self)}
+
+    def evaluate(self, x):
+        p = x[self.key]
+        if self.inverse:
+            p = sorted(range(len(p)), key=p.__getitem__)
+        row = [1] + [0] * (len(p) - 1)
+        for i in range(len(p)):
+            old = row
+            row = [0] * len(old)
+            rank = sum(v < p[i - 1] for v in p[: i - 1]) if i else 0
+            total = 0
+            for j, v in enumerate(p):
+                if self.triangle * (j - i) <= 0 and (
+                    not self.extreme or all((v - u) * self.extreme >= 0 for u in p[min(i, j) : max(i, j) + 1])
+                ):
+                    row[j] = (
+                        total + (old[j] if not i or not self.hold or self.hold * (j - rank) <= 0 else 0)
+                    ) % self.mod
+                total += old[j]
+        return sum(row) % self.mod
+
+    def bounded_evaluate(self, x):
+        if x[self.n] <= 30:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        n = s.fields[self.n]["max"]
+        yield Plan("order-filters", "O(N²)", 8 * n * n, 6 * n, 40 * n + s.input_bytes() + 65536, "modint")
+
+    def cpp(self, plan):
+        data = (
+            f"""vector<int> p(n);
+            for(int i=0;i<n;++i)p[x.{self.key}[i]-{self.base}]=i;"""
+            if self.inverse
+            else f"const auto& p=x.{self.key};"
+        )
+        prep = ""
+        filters = []
+        if self.triangle:
+            filters.append("j<=i" if self.triangle > 0 else "i<=j")
+        if self.extreme:
+            cmp = "<" if self.extreme > 0 else ">"
+            prep = f"""
+            // 位置 j の値が区間の極値になる範囲を左右に伸ばす。
+            vector<int> low(n),high(n);
+            for(int j=0;j<n;++j){{
+                int l=j,r=j;
+                while(l&&p[l-1]{cmp}p[j])--l;
+                while(r+1<n&&p[r+1]{cmp}p[j])++r;
+                low[j]=l;
+                high[j]=r;
+            }}"""
+            filters.append("low[j]<=i&&i<=high[j]")
+        rank = ""
+        keep = "row[j]"
+        if self.hold:
+            rank = """int rank=0;
+                for(int t=0;t+1<i;++t)rank+=p[t]<p[i-1];"""
+            keep = "(j<=rank?row[j]:Mint(0))" if self.hold > 0 else "(j>=rank?row[j]:Mint(0))"
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            int n=x.{self.n};
+            {data}
+            {prep}
+            vector<Mint> row(n);
+            row[0]=1;
+            for(int i=0;i<n;++i){{
+                {rank}
+                // 小さい位置から移る場合を累積和で数え、同じ位置にとどまる場合を加える。
+                Mint prefix=0;
+                for(int j=0;j<n;++j){{
+                    Mint old=row[j];
+                    row[j]=({"&&".join(filters) or "true"})?prefix+{keep}:Mint(0);
+                    prefix+=old;
+                }}
+            }}
+            return accumulate(row.begin(),row.end(),Mint(0)).val();
+        }}"""
+
+
+def infer_order_maps(s, oracle, seed, log):
+    from itertools import permutations
+
+    from identify import identify
+
+    if (
+        s.kind != "modular"
+        or s.domain.cases
+        or s.shifted
+        or len(s.domain.constraints) != 1
+        or len(s.fields) != 2
+        or len(s.lengths) != 1
+    ):
+        return []
+    (c,) = s.domain.constraints
+    if c["kind"] != "permutation":
+        return []
+    (n,) = s.lengths
+    p, base = c["array"], c["base"]
+    lo, hi = s.small_bounds(n)
+    mod = s.output["modulus"]
+    if s.fields[n]["min"] < 1 or lo > 2 or hi < 5 or s.fields[n]["max"] > 7500 or not 1 < mod < 2**31:
+        return []
+    rng = Random(seed)
+
+    def probes():
+        for m in (2, 3, 4, 5):
+            a = list(permutations(range(base, base + m)))
+            rng.shuffle(a)
+            for v in a[:20]:
+                yield {n: m, p: list(v)}
+
+    candidates = [
+        OrderedIndices(n, p, base, mod, *t)
+        for t in product((False, True), (0, 1, -1), (0, 1, -1), (0, 1, -1))
+        # With hold limited to the previous rank (at most i-1), a path above
+        # the diagonal must keep increasing and leaves the grid before it ends.
+        if not (t[1] == 0 and t[3] == 1)
+    ]
+    models = identify(s, oracle, candidates, probes(), log)
+    if models or lo > 1:
+        return models
+    return infer_rank_split(s, oracle, n, p, base, mod, seed, log)
+
+
+@dataclass(frozen=True)
+class RankSplit:
+    n: str
+    field: str
+    base: int
+    mod: int
+    increasing: bool
+    average: bool
+    weights: tuple
+
+    def describe(self):
+        return {"topology": "intervals", "operator": "rank split", **asdict(self)}
+
+    def evaluate(self, x):
+        from functools import cache
+
+        a, b, c = self.weights
+
+        @cache
+        def fold(p):
+            if not p:
+                return 0
+            total = 0
+            for i, v in enumerate(p):
+                l = tuple(u for u in p[:i] if (u < v) == self.increasing)
+                r = tuple(u for u in p[i + 1 :] if (u > v) == self.increasing)
+                total += a + b * fold(l) + c * fold(r)
+            return total * (pow(len(p), -1, self.mod) if self.average else 1) % self.mod
+
+        return fold(tuple(x[self.field]))
+
+    def bounded_evaluate(self, x):
+        if x[self.n] <= 25:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        n = s.fields[self.n]["max"]
+        if self.average and n >= self.mod:
+            return
+        yield Plan(
+            "rank-split",
+            "O(N² log(N+1))",
+            n * n * 7 * n.bit_length(),
+            (n + 3) ** 2,
+            s.input_bytes() + 4 * (n + 3) ** 2 + 192 * n + 65536,
+            "modint",
+        )
+
+    def cpp(self, plan):
+        from recurrence import residue_cpp
+
+        a, b, c = [residue_cpp(z, self.mod) for z in self.weights]
+        return f"""
+        #include <atcoder/modint>
+        #include <atcoder/fenwicktree>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            int n=x.{self.n};
+            vector<int> p(n+2);
+            p[n+1]=n+1;
+            for(int i=1;i<=n;++i){{
+                int rank=x.{self.field}[i-1]-{self.base};
+                p[i]={"rank+1" if self.increasing else "n-rank"};
+            }}
+            {"vector<Mint> inv(n+1);for(int i=1;i<=n;++i)inv[i]=Mint(i).inv();" if self.average else ""}
+            // 両端の位置と値の間にある点を選ぶと、残りは左右の長方形に分かれる。
+            using Tree=atcoder::fenwick_tree<Mint>;
+            vector<Tree> right(n+2,Tree(n+2));
+            Mint ans=0;
+            for(int l=n;l>=0;--l){{
+                Tree left(n+2);
+                atcoder::fenwick_tree<int> count(n+2);
+                for(int r=l+1;r<=n+1;++r)if(p[l]<p[r]){{
+                    int lo=p[l]+1,hi=p[r];
+                    int size=count.sum(lo,hi);
+                    // 分割点の値を添字にして、左側と右側の答えをそれぞれ区間で集計する。
+                    Mint v=Mint({a})*size+Mint({b})*left.sum(lo,hi)+Mint({c})*right[r].sum(lo,hi);
+                    {"v*=inv[size];" if self.average else ""}
+                    left.add(p[r],v);
+                    right[r].add(p[l],v);
+                    count.add(p[r],1);
+                    if(!l&&r==n+1)ans=v;
+                }}
+            }}
+            return ans.val();
+        }}"""
+
+
+def infer_rank_split(s, oracle, n, p, base, mod, seed, log):
+    from functools import cache
+    from itertools import permutations
+
+    from identify import identify
+    from linear_fit import solve_mod
+    from series_product import prime
+
+    if s.fields[n]["max"] >= mod or not prime(mod):
+        return []
+
+    @cache
+    def ask(order):
+        if not order:
+            return 0
+        return oracle.ask({n: len(order), p: [base + v for v in order]})
+
+    def value(xs):
+        a = sorted(xs)
+        return ask(tuple(a.index(v) for v in xs))
+
+    rows = []
+    for size in range(1, 5):
+        for v in permutations(range(size)):
+            y = ask(v)
+            for sign in (False, True):
+                l = sum(value([u for u in v[:i] if (u < t) == sign]) for i, t in enumerate(v))
+                r = sum(value([u for u in v[i + 1 :] if (u > t) == sign]) for i, t in enumerate(v))
+                rows.append((sign, size, l, r, y))
+    models = []
+    for sign, average in product((False, True), repeat=2):
+        eqs = [[m, l, r, y * (m if average else 1)] for inc, m, l, r, y in rows if inc == sign]
+        weights = solve_mod(eqs, mod)
+        if weights and any(weights[1:]):
+            models.append(RankSplit(n, p, base, mod, sign, average, tuple(weights)))
+    rng = Random(seed)
+    probes = ({n: 5, p: rng.sample(range(base, base + 5), 5)} for _ in range(24))
+    return identify(s, oracle, models, probes, log)
+
+
+@dataclass(frozen=True)
+class RankDecisions:
+    n: str
+    cap: str
+    key: str
+    mask: int
+    reverse: bool
+    exact: bool
+    mod: int
+
+    def describe(self):
+        return {"topology": "binary operations", "operator": "lexicographic thresholds", **asdict(self)}
+
+    def evaluate(self, x):
+        from collections import Counter
+
+        a = x[self.key][::-1] if self.reverse else x[self.key]
+        k = x[self.cap]
+        totals = Counter()
+        for word in range(1 << len(a)):
+            if word.bit_count() > k or self.exact and word.bit_count() < k:
+                continue
+            value = 0
+            for i, t in enumerate(a):
+                v = t ^ self.mask
+                value = (value | v) if word >> i & 1 else (value & v)
+            totals[value] += 1
+        return totals[max(totals)] % self.mod
+
+    def bounded_evaluate(self, x):
+        if x[self.n] <= 13:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        from series_product import prime
+
+        n = s.fields[self.n]["max"]
+        total = s.domain.total.get(self.n, n * (s.domain.cases["max"] if s.domain.cases else 1))
+        if n < self.mod and self.mod > 2 and prime(self.mod):
+            yield Plan(
+                "rank-decisions",
+                "O(N + log mod)",
+                total * 42 + 100 * s.domain.cases["max"] if s.domain.cases else total * 42 + 100,
+                3 * n,
+                s.input_bytes() + 16 * n + 65536,
+                "modint",
+                ("each bit is a strict comparison on the reversed decision word", "initial bits zero"),
+            )
+
+    def cpp(self, plan):
+        init = "choose(n,k)" if self.exact else "0"
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            auto a=x.{self.key};
+            {"reverse(a.begin(),a.end());" if self.reverse else ""}
+            {"for(auto& v:a)v^=" + str(self.mask) + "LL;" if self.mask else ""}
+            int n=x.{self.n},k=x.{self.cap};
+            vector<Mint> fact(n+1,1),inv(n+1);
+            for(int i=1;i<=n;++i)fact[i]=fact[i-1]*i;
+            inv[n]=fact[n].inv();
+            for(int i=n;i>=1;--i)inv[i-1]=inv[i]*i;
+            auto choose=[&](int t,int r){{return r<0||r>t?Mint(0):fact[t]*inv[r]*inv[t-r];}};
+            Mint total={init};
+            {" " if self.exact else "for(int j=0;j<=k;++j)total+=choose(n,j);"}
+            // 操作列を末尾から読むと、各ビットは入力の反転列との大小で決まる。
+            // 最後の k 回を全て 1 とした列で立つビットだけを残す。
+            long long active=0;
+            for(int i=n-k;i<n;++i)active|=a[i];
+            if(!active)return total.val();
+            Mint ans=0;
+            for(int i=n-1;i>=0;--i){{
+                // 最も大きい境界を追跡し、ここで初めて境界を超える列を数える。
+                Mint zero={"choose(i,k)" if self.exact else f"(total+choose(i,k))*Mint({(self.mod + 1) // 2})"};
+                Mint one=total-zero;
+                if(active&~a[i]){{
+                    active&=~a[i];
+                    total=one;
+                    if(--k<0)break;
+                }}else{{
+                    ans+=one;
+                    total=zero;
+                }}
+            }}
+            return ans.val();
+        }}"""
+
+
+def infer_decisions(s, oracle, seed, log):
+    from identify import identify
+
+    if s.shifted or len(s.fields) != 3 or len(s.lengths) != 1:
+        return []
+    (n,) = s.lengths
+    cols = [k for k, f in s.fields.items() if f["type"] == "array"]
+    if len(cols) != 1:
+        return []
+    (key,) = cols
+    (k,) = s.fields.keys() - {key, n}
+    a = s.fields[key]
+    v = a["element"]
+    if (
+        v["type"] not in ("int", "int64")
+        or a.get("offset")
+        or v["min"] < 0
+        or v["max"] >= 1 << 62
+        or s.fields[n]["min"] < 1
+        or s.fields[k]["type"] not in ("int", "int64")
+        or s.fields[k]["min"] < 0
+        or [r for r in s.domain.constraints if r["kind"] != "sum"]
+        != [{"kind": "bound", "left": k, "right": n}]
+    ):
+        return []
+    low, hi = s.small_bounds(n)
+    left, right = s.small_bounds(k)
+    u, w = s.small_bounds(key + "[$i]")
+    if low > 2 or not 5 <= hi <= 13 or left > 1 or right < 3 or w - u < 3:
+        return []
+    mask = (1 << v["max"].bit_length()) - 1
+    models = [
+        RankDecisions(n, k, key, m, rev, exact, s.output["modulus"])
+        for m, rev, exact in product((0, mask), (False, True), (False, True))
+    ]
+    rng = Random(seed)
+    pool = []
+    for size in range(2, min(8, hi) + 1):
+        pool.append({n: size, k: 1, key: [u] * size})
+        for _ in range(8):
+            pool.append(
+                {n: size, k: rng.randint(1, min(size, right)), key: [rng.randint(u, w) for i in range(size)]}
+            )
+    return identify(s, oracle, models, pool, log)
+
+
+# A monotone interval predicate has a set of inclusion-minimal positive
+# intervals. Powers of two label their endpoint summands without assuming
+# any particular game, selection order, or rule for breaking ties.
+@dataclass(frozen=True)
+class RankIntervals:
+    n: str
+    field: str
+    lower: str
+    upper: str
+    rules: tuple
+
+    def describe(self):
+        return {"operator": "rank interval frontier", **asdict(self)}
+
+    def endpoint_pairs(self, values):
+        from itertools import permutations
+
+        a = sorted(values)
+        block, extra = self.rules[len(a) % 2]
+        if len(a) < len(extra):
+            return
+        for locations in permutations(range(len(a)), len(extra)):
+            pinned = dict(zip(locations, extra))
+            it = iter(block * len(a))
+            left = right = 0
+            for i, v in enumerate(a):
+                c = pinned[i] if i in pinned else next(it)
+                if c & 1:
+                    left += v
+                if c & 2:
+                    right += v
+            yield left, right
+
+    def evaluate(self, x):
+        return any(x[self.lower] <= a and b <= x[self.upper] for a, b in self.endpoint_pairs(x[self.field]))
+
+    def bounded_evaluate(self, x):
+        if x[self.n] <= 20:
+            return self.evaluate(x)
+
+    def plans(self, schema):
+        n = schema.fields[self.n]["max"]
+        m = max(len(extra) for _, extra in self.rules)
+        if n >= 2**29 or schema.fields[self.field]["element"]["max"] * n >= 2**62:
+            return
+        yield Plan(
+            "rank-intervals",
+            ("O(N log N)" if m < 2 else "O(N²)"),
+            48 * n + 14 * n**m,
+            5 * n + 4,
+            40 * n + schema.input_bytes() + 1024,
+            assumptions=("inclusion-monotone intervals", "periodic rank masks after at most two deletions"),
+        )
+
+    def cpp(self, plan):
+        from reroot import initializer
+
+        # Mask offsets alternate after the first deletion. A second
+        # deletion returns to the original phase.
+        rules = [(len(e), *b, *(e + (0,) * (2 - len(e)))) for b, e in self.rules]
+        return f"""Answer solve(const Input& x){{
+            int n=x.{self.n};
+            auto a=x.{self.field};
+            ranges::sort(a);
+            // 下端に足す値を 1、上端に足す値を 2、両方に足す値を 3 で表す。
+            constexpr int rule[2][5]={initializer(rules)};
+            auto [count,first,second,u,v]=rule[n%2];
+            using Pair=array<long long,2>;
+            auto add=[](Pair s,int t,long long w){{
+                if(t&1)s[0]+=w;
+                if(t&2)s[1]+=w;
+                return s;
+            }};
+            auto inside=[&](Pair s){{return x.{self.lower}<=s[0]&&s[1]<=x.{self.upper};}};
+            // 例外を一つ通過するたびに交互に足す順番が入れ替わる。
+            vector<Pair> pref(n+1),rev(n+1);
+            for(int i=0;i<n;i++){{
+                pref[i+1]=add(pref[i],i%2?second:first,a[i]);
+                rev[i+1]=add(rev[i],i%2?first:second,a[i]);
+            }}
+            if(!count)return inside(pref[n]);
+            for(int i=0;i<n;i++){{
+                Pair p=pref[i];
+                for(int k=0;k<2;k++)p[k]-=rev[i+1][k];
+                if(count==1){{
+                    for(int k=0;k<2;k++)p[k]+=rev[n][k];
+                    if(inside(add(p,u,a[i])))return true;
+                    continue;
+                }}
+                // 例外の間だけ逆順の累積和を使う。
+                for(int j=i+1;j<n;j++){{
+                    Pair q=p;
+                    for(int k=0;k<2;k++)q[k]+=rev[j][k]+pref[n][k]-pref[j+1][k];
+                    if(inside(add(add(q,u,a[i]),v,a[j])))return true;
+                    if(u!=v&&inside(add(add(q,v,a[i]),u,a[j])))return true;
+                }}
+            }}
+            return false;
+        }}"""
+
+
+def rank_blocks(word):
+    from itertools import combinations
+
+    for k in range(min(2, len(word) - 2) + 1):
+        for positions in combinations(range(len(word)), k):
+            rest = tuple(c for j, c in enumerate(word) if j not in positions)
+            if all(c == rest[i % 2] for i, c in enumerate(rest)):
+                yield rest[:2], tuple(sorted(word[j] for j in positions))
+
+
+def infer_rank_intervals(s, oracle, seed, log):
+    from identify import consistent, discriminate
+
+    shape = s.integer_sequence(2, constraints=("bound",))
+    if s.kind != "bool" or not shape or len(s.domain.constraints) != 1 or len(shape[2]) != 2:
+        return []
+    n, field, args = shape
+    rule = s.domain.constraints[0]
+    l, r = rule["left"], rule["right"]
+    if {l, r} != set(args) or rule != {"kind": "bound", "left": l, "right": r}:
+        return []
+    low, high = s.small_bounds(n)
+    x, y = s.small_bounds(field + "[$i]")
+    cap = min(s.small_bounds(k)[1] for k in args)
+    if not (
+        1 <= low <= 3
+        and high >= 6
+        and cap >= 15
+        and x <= 1
+        and 8 <= y
+        and all(s.small_bounds(k)[0] <= 0 for k in args)
+        and s.fields[field]["element"]["min"] >= 0
+    ):
+        return []
+
+    def obj(a, left, right):
+        return {n: len(a), field: a, l: left, r: right}
+
+    def first(length):
+        a = [1 << i for i in range(length)]
+        # Find one exposed endpoint pair by minimizing the upper bound
+        # and then maximizing the lower bound at this upper bound.
+        top = sum(a)
+        if not oracle.ask(obj(a, 0, top)):
+            return []
+        i, j = -1, top
+        while j - i > 1:
+            m = (i + j) // 2
+            if oracle.ask(obj(a, 0, m)):
+                j = m
+            else:
+                i = m
+        i, end = 0, j + 1
+        while end - i > 1:
+            m = (i + end) // 2
+            if oracle.ask(obj(a, m, j)):
+                i = m
+            else:
+                end = m
+        word = [int(bool(i & v)) + 2 * int(bool(j & v)) for v in a]
+        return sorted(set(rank_blocks(word)))
+
+    blocks = [first(m) for m in (4, 3)]
+    family = [RankIntervals(n, field, l, r, p) for p in product(*blocks)]
+    models = consistent(s, oracle, family)
+    if not models:
+        return []
+    rng = Random(seed ^ 0x125)
+
+    def probes():
+        for i in range(44):
+            m = rng.randint(max(2, low), min(8, high))
+            a = rng.choices(range(1, min(6, y) + 1), k=m)
+            # Probe boundaries, where a one-unit change may flip the answer.
+            model = rng.choice(models)
+            b, c = rng.choice(list(model.endpoint_pairs(a)))
+            b = max(0, min(cap, b + (i % 3 == 0)))
+            c = max(b, min(cap, c - (i % 3 == 1)))
+            yield obj(a, b, c)
+
+    models, checked = discriminate(s, oracle, models, probes(), audit=24)
+    if len(models) == 1 and checked >= 24:
+        log("identify", model=models[0].describe(), probes=checked)
+        return models
+    return []

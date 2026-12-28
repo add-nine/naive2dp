@@ -1,0 +1,50 @@
+Answer solve(const Input& x){
+    // 区間の左端から入った流れの行き先と、区間内で生じた流れを分けて記録する。
+    constexpr int width=@WIDTH;
+    struct Summary{
+        array<int,width> to;
+        array<long long,width> add;
+    };
+    auto identity=[](){
+        Summary a{};
+        iota(a.to.begin(),a.to.end(),0);
+        return a;
+    };
+    auto advance_state=[](int mask,int d,int){
+        if(!mask&&!d)return 0;
+        int bit=1<<(@DIGIT);
+        @REPLACE
+        return mask|bit;
+    };
+    auto leaf=[&](int mask){
+        auto a=identity();
+        if(mask){
+            for(int i=1;i<width;++i)a.to[i]=i-1;
+            a.to[0]=__builtin_popcount(mask)-1;
+            a.add[a.to[0]]=1;
+        }
+        return a;
+    };
+    auto join=[](const Summary& a,const Summary& b){
+        Summary c=b;
+        for(int i=0;i<width;++i){
+            c.to[i]=b.to[a.to[i]];
+            c.add[b.to[i]]+=a.add[i];
+        }
+        return c;
+    };
+    @TABLE
+    static const auto table=build();
+    // 上位桁から順に、目標より小さい数の区間を左から連結する。
+    long long n=@INDEX;
+    vector<int> ds;
+    for(;n;n/=radix)ds.push_back(n%radix);
+    int state=0;
+    auto acc=identity();
+    for(int i=int(ds.size())-1;i>=0;--i){
+        for(int d=0;d<ds[i];++d)
+            acc=join(acc,table[i][advance_state(state,d,i)]);
+        state=advance_state(state,ds[i],i);
+    }
+    return acc.add[0]+1;
+}

@@ -485,3 +485,175 @@ def infer_crossing(s, oracle, log):
         log("frontier", width=w)
         return models
     return []
+
+
+@dataclass(frozen=True)
+class CostDistribution:
+    """Superpose independently resolved letters after recovering the cost of one word."""
+
+    word: str
+    bound: str
+    alphabet: str
+    wildcard: str
+    machine: Control
+    discovery: dict
+    mod: int
+
+    def describe(self):
+        return {"topology": "scan", "operator": "cost-distribution", **asdict(self)}
+
+    def evaluate(self, x):
+        m = self.machine
+        limit = x[self.bound]
+        dp = {(0, m.initial): 1}
+        for c in x[self.word]:
+            choices = range(len(self.alphabet)) if c == self.wildcard else (self.alphabet.index(c),)
+            nxt = {}
+            for (i, k), ways in dp.items():
+                for a in choices:
+                    j, d = m.edges[i][a]
+                    if k + d <= limit:
+                        nxt[j, k + d] = (nxt.get((j, k + d), 0) + ways) % self.mod
+            dp = nxt
+        return sum(v for (i, k), v in dp.items() if k + m.final[i] <= limit) % self.mod
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.word]["length"]]["max"]
+        k = s.fields[self.bound]["max"]
+        if k >= 1 << 29 or n >= 1 << 31:
+            return
+        cells = (k + 1) * len(self.machine.edges)
+        yield Plan(
+            "cost-distribution",
+            "O(N K states alphabet)",
+            n * cells * (2 * len(self.alphabet) + 2),
+            2 * cells,
+            s.input_bytes() + 8 * cells + 65536,
+            "modint",
+        )
+
+    def cpp(self, plan):
+        import json
+
+        m = self.machine
+        table = ",\n".join(
+            "{" + ", ".join("{" + str(j) + ", " + str(d) + "}" for j, d in row) + "}" for row in m.edges
+        )
+        last = ", ".join(map(str, m.final))
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            constexpr int states={len(m.edges)};
+            constexpr string_view letters={json.dumps(self.alphabet + self.wildcard)};
+            constexpr pair<int,int> edge[states][{len(self.alphabet)}]={{
+                {table}
+            }};
+            constexpr int finish[]={{{last}}};
+            int k=x.{self.bound};
+            if(k<{m.initial})return 0;
+            vector<vector<Mint>> dp(states,vector<Mint>(k+1)),next=dp;
+            dp[0][{m.initial}]=1;
+            // 文字が未確定なら、選べる文字ごとにコストの分布を足す。
+            for(char c:x.{self.word}){{
+                int a=letters.find(c);
+                for(auto& row:next)fill(row.begin(),row.end(),0);
+                for(int i=0;i<states;++i){{
+                    for(int b=0;b<{len(self.alphabet)};++b){{
+                        if(a!={len(self.alphabet)} && a!=b)continue;
+                        auto [j,d]=edge[i][b];
+                        for(int t=d;t<=k;++t)next[j][t]+=dp[i][t-d];
+                    }}
+                }}
+                dp.swap(next);
+            }}
+            // 終端のコストを加えても上限を超えない場合を数える。
+            Mint ans=0;
+            for(int i=0;i<states;++i)
+                for(int t=0;t<=k-finish[i];++t)ans+=dp[i][t];
+            return ans.val();
+        }}"""
+
+
+def infer_distribution(s, oracle, seed, log):
+    if (
+        s.kind != "modular"
+        or len(s.fields) != 3
+        or s.domain.cases
+        or s.exponential
+        or not 3 <= s.output.get("modulus", 0) < 1 << 31
+    ):
+        return []
+    strings = [k for k, f in s.fields.items() if f["type"] == "string"]
+    if len(strings) != 1:
+        return []
+    word = strings[0]
+    desc = s.fields[word]
+    n = desc["length"]
+    bound = next(k for k in s.fields if k not in (word, n))
+    off = desc.get("offset", 0)
+    if (
+        s.fields[bound]["type"] not in ("int", "int64")
+        or desc.get("spaced")
+        or any(t["kind"] != "bound" or t["left"] != bound or t["right"] != n for t in s.domain.constraints)
+    ):
+        return []
+    low, high = s.small_bounds(n)
+    lo, hi = s.small_bounds(bound)
+    chars = desc["alphabet"]
+    if (
+        low + off != 1
+        or low != s.fields[n]["min"]
+        or high + off < 4
+        or not 3 <= len(chars) <= 7
+        or not 0 <= lo == s.fields[bound]["min"] < hi < 1 << 28
+    ):
+        return []
+
+    def upper(w):
+        return s.domain.bounds.upper(bound, {n: len(w) - off}, hi)
+
+    def obj(w, k):
+        return {n: len(w) - off, word: w, bound: k}
+
+    # A single substitution must be the sum of the disjoint alternatives.
+    single = {c: oracle.ask(obj(c, upper(c))) for c in chars}
+    wildcard = [c for c, v in single.items() if v == len(chars) - 1]
+    if len(wildcard) != 1 or any(v != 1 for c, v in single.items() if c != wildcard[0]):
+        return []
+    star = wildcard[0]
+    alphabet = chars.replace(star, "")
+    tests = list(challenges(len(alphabet), high + off, seed))
+
+    def cost(indices):
+        if not indices:
+            # Only the extension of the model to the empty word is guessed.
+            return lo
+        if len(indices) > high + off:
+            raise Unobservable("cost observation too long")
+        w = "".join(alphabet[a] for a in indices)
+        l, r = lo, upper(w)
+        if oracle.ask(obj(w, r)) != 1:
+            raise Unsupported("resolved word does not expose a threshold")
+        while l < r:
+            mid = (l + r) // 2
+            if oracle.ask(obj(w, mid)) == 1:
+                r = mid
+            else:
+                l = mid + 1
+        return l
+
+    try:
+        m, e = discover(cost, tests, lambda *_: None, arity=len(alphabet))
+    except Unsupported:
+        return []
+    if not e["splits"] or any(d >= 1 << 29 for row in m.edges for _, d in row):
+        return []
+    model = CostDistribution(word, bound, alphabet, star, m, e, s.output["modulus"])
+    rng = random.Random(seed)
+    probes = []
+    for length in range(2, min(10, high + off) + 1):
+        for w in (star * length, "".join(rng.choices(chars, k=length))):
+            probes.extend(obj(w, k) for k in sorted({lo, upper(w), max(lo, upper(w) - 1)}))
+    probes.sort(key=lambda x: -x[n])
+    return identify(s, oracle, [model], probes, log)

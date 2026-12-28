@@ -8,6 +8,8 @@ from choice_source import (
     Reader,
     assignment,
     call,
+    comparison,
+    conditional,
     ident,
     insert,
     nodes,
@@ -64,6 +66,7 @@ class Analysis(Reader):
         self.counter = 0
         self.arrays = {}
         self.tables = {}
+        self.copies = {}
         self.sets = []
         self.stage = "declarations"
         self.location = 0
@@ -104,6 +107,7 @@ class Analysis(Reader):
             if f in (
                 "abs",
                 "llabs",
+                "gcd",
                 "int",
                 "max",
                 "min",
@@ -115,7 +119,7 @@ class Analysis(Reader):
                     check(text(part(args[0], "type")) == "unsigned")
                     args = [part(args[0], "value")]
                 vals = [self.expr(a, env) for a in args]
-                if f in ("min", "max"):
+                if f in ("min", "max", "gcd"):
                     check(len(vals) == 2)
                     return (f, *vals)
                 check(len(vals) == 1)
@@ -150,6 +154,10 @@ class Analysis(Reader):
                     return ("cell", row[1], row[2], idx)
                 return ("lookup", row, idx)
             raise Unsupported
+        if t == "field_expression" and self.copies and part(node, "argument").type == "identifier":
+            name = self.field(node)
+            if self.s.fields[name]["type"] == "array":
+                return ("column", name)
         if t == "field_expression" and part(node, "argument").type == "subscript_expression":
             return (
                 "member",
@@ -204,6 +212,18 @@ class Analysis(Reader):
     def add_vars(self, n, env):
         for ty, name, v in declarations(n):
             check(name not in env and name not in self.arrays and name != self.input)
+            if (
+                not self.child
+                and not self.effects
+                and ty in ("auto", "vector<int>", "vector<longlong>")
+                and v.type == "field_expression"
+                and part(v, "argument").type == "identifier"
+            ):
+                source = self.field(v)
+                if self.s.fields[source]["type"] == "array":
+                    self.copies[name] = source
+                    self.arrays[name] = env[name] = ("copy", name)
+                    continue
             if ty in (
                 "vector",
                 "vector<int>",
@@ -333,7 +353,7 @@ class Analysis(Reader):
                                 st.type == "assignment_expression"
                                 and part(st, "left").type == "subscript_expression"
                             ):
-                                check(self.tables)
+                                check(self.tables or self.copies)
                                 return
                             k, _, _ = assignment(st)
                             if k in local:
@@ -402,7 +422,11 @@ class Analysis(Reader):
                         st.type == "assignment_expression" and part(st, "left").type == "subscript_expression"
                     ):
                         target = self.expr(part(st, "left"), local)
-                        check(self.tables and text(part(st, "operator")) == "=" and op(target) == "lookup")
+                        check(
+                            (self.tables or self.copies)
+                            and text(part(st, "operator")) == "="
+                            and op(target) == "lookup"
+                        )
                         self.record(
                             n,
                             target,
@@ -426,6 +450,39 @@ class Analysis(Reader):
             check(len(out) <= 64)
             lanes = out
         return lanes
+
+    def exclusion(self, loop, local, registers):
+        """Lift a read-only scan followed by a zero return into a set lookup."""
+        field = self.field(part(loop, "right"))
+        col = self.s.fields[field]
+        check(col["type"] == "array" and not col.get("power_of_two") and not col.get("offset"))
+        item = col["element"]
+        attrs = item.get("fields", {"": item})
+        check(all(v["type"] in ("int", "int64") for v in attrs.values()))
+        decl = part(loop, "declarator")
+        if decl.type == "reference_declarator":
+            decl = one(decl)
+        labels = (
+            list(map(ident, nodes(decl))) if decl.type == "structured_binding_declarator" else [ident(decl)]
+        )
+        check(len(labels) == len(attrs) and not set(labels).intersection(local))
+        check(decl.type == "structured_binding_declarator" or item["type"] != "record")
+        keys = dict(zip(labels, attrs, strict=True))
+        test, then = conditional(
+            one(part(loop, "body")) if part(loop, "body").type == "compound_statement" else part(loop, "body")
+        )
+        check(len(then) == 1 and self.expr(returned(then[0]), local) == 0)
+
+        def pairs(node):
+            if text(part(node, "operator")) == "&&":
+                for arg in comparison(node, "&&"):
+                    yield from pairs(arg)
+            else:
+                key, v = comparison(node, "==", lambda sub: text(sub) in keys)
+                check(ident(v) in registers)
+                yield keys[ident(key)], local[ident(v)]
+
+        return field, tuple(pairs(test))
 
     def recursive(self, lam, name, env, tail):
         self.stage = "recursion"
@@ -476,18 +533,33 @@ class Analysis(Reader):
         # Apart from the declared reduction, reject such aliases.
         def pure(node):
             if node.type in ("assignment_expression", "update_expression"):
-                k, _, _ = assignment(node)
-                check(k not in env or k == result)
+                if node.type == "assignment_expression" and part(node, "left").type == "subscript_expression":
+                    check(ident(part(part(node, "left"), "argument")) in self.copies)
+                else:
+                    k, _, _ = assignment(node)
+                    check(k not in env or k == result)
             for c in nodes(node):
                 pure(c)
 
         pure(part(lam, "body"))
-        paths = self.block(nodes(part(lam, "body")), local)
+        body = nodes(part(lam, "body"))
+        exclusions = []
+        while body and body[0].type == "for_range_loop" and part(body[0], "right").type == "field_expression":
+            check(not self.copies and not self.sets and not result and not starts)
+            exclusions.append(self.exclusion(body.pop(0), local, names))
+        paths = self.block(body, local)
         check(result or not paths)
+        if self.copies:
+            from flow_constraints import constraints
+
+            self.stage = "array constraints"
+            check(not starts and not self.sets and result)
+            return constraints(self, names, initial, result, env[result], empty)
         self.stage = "transition equations"
         ir = self.equations(names, initial, result, env.get(result, 0))
         check(not starts or ir.reduction in ("min", "max"))
-        return replace(ir, starts=starts, empty=empty)
+        check(not exclusions or ir.default == 0 and ir.reduction in ("any", "count"))
+        return replace(ir, starts=starts, empty=empty, exclusions=tuple(exclusions))
 
     def equations(self, names, initial, result, default):
         edges = []
@@ -669,7 +741,7 @@ class Analysis(Reader):
                 check(not self.tables)
                 return self.recursive(v, name, env, body[i + 1 :])
             self.add_vars(n, env)
-        check(not self.sets)
+        check(not self.sets and not self.copies)
         self.stage = "loops"
         self.block(body[i:], env)
         if self.tables:

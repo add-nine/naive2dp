@@ -35,6 +35,8 @@ class Axis:
         return self.high - self.low + 1
 
     def slot(self):
+        if self.kind == "quotient":
+            return f"int({self.key}/n2_unit[n2_outer]-n2_low[n2_outer])"
         if self.divisors:
             return f"n2_id_{self.key}.at({self.key})"
         if self.choices:
@@ -49,7 +51,7 @@ class Axis:
 def flat(axes, *, write=False):
     offset = "0"
     for a in axes:
-        slot = "n2_slot_" + a.key if write and a.choices else a.slot()
+        slot = "n2_slot_" + a.key if write and (a.choices or a.kind == "quotient") else a.slot()
         offset = f"({slot})" if offset == "0" else f"({offset} * {a.size} + ({slot}))"
     return offset
 
@@ -277,13 +279,21 @@ class Layers:
             2 * width,
             schema.input_bytes() + self.extra_bytes + (32 if self.f.result == "long double" else 16) * width,
             self.f.result,
-            ("one layer per recursive call",),
+            ("ordered phases within a layer",)
+            if self.transform == "ordered phases"
+            else ("monotone coordinates within and across layers",)
+            if any(a.kind == "cursor" for a in self.axes)
+            else ("one layer per recursive call",),
         )
 
     def cpp(self):
         f = self.f
         pos = f.params[self.layer][1]
-        params = ", ".join(t + " " + k for t, k in f.params)
+        types = {k: t for t, k in f.params}
+        for a in self.axes:
+            if a.kind == "quotient":
+                types[a.key] = "__int128"
+        params = ", ".join(t + " " + k for k, t in types.items())
         args = ", ".join(k for t, k in f.params)
         width = prod(a.size for a in self.axes)
         start = cpp(self.initial[self.layer])
@@ -317,15 +327,22 @@ class Layers:
                 if ({pos}) n2_values_{a.key}={{{prev}}}; else n2_values_{a.key}[0]={seed};
                 for(int n2_slot_{a.key}=0;n2_slot_{a.key}<({pos}?{a.size}:1);++n2_slot_{a.key}){{
                 int {a.key}=n2_values_{a.key}[n2_slot_{a.key}];""")
+            elif a.kind == "quotient":
+                begin.append(f"""
+                // 用いる倍数の範囲を詰めて、先頭からの差を添字にする。
+                for(int n2_slot_{a.key}=0;n2_slot_{a.key}<={a.right}-{a.left};++n2_slot_{a.key}){{
+                    __int128 {a.key}=({a.left}+n2_slot_{a.key})*n2_unit[{pos}];""")
+            elif a.kind == "phase":
+                begin.append(f"for(bool {a.key}:{{{a.left}, {a.right}}}){{")
             elif a.kind == "cursor":
-                begin.append(f"for(int {a.key}={a.right}; {a.key}>=0; --{a.key}){{")
+                begin.append(f"for(int {a.key}={a.right}; {a.key}>={a.left}; --{a.key}){{")
             else:
                 begin.append(f"for(int {a.key}={a.left}; {a.key}<={a.right}; ++{a.key}){{")
         # The lookup in row i+1 decodes values using the columns of row i.
         # Keep the reader outside the per-state loop to avoid parameter shadowing.
-        cursor = any(a.kind == "cursor" for a in self.axes)
-        outer = "n2_outer" if cursor else ""
-        child_params = ", ".join(t + " " + (k if k != pos else outer) for t, k in f.params)
+        cursor = any(a.kind in ("cursor", "phase") for a in self.axes)
+        outer = "n2_outer" if cursor or any(a.kind == "quotient" for a in self.axes) else ""
+        child_params = ", ".join(t + " " + (k if k != pos else outer) for k, t in types.items())
         row = f"(n2_outer == {pos} ? n2_row : n2_next_row)" if cursor else "n2_next_row"
         inner = "\n".join(render(self.step.body, tuple(range(len(f.params))), False))
         end_index = flat(self.axes)
@@ -333,7 +350,11 @@ class Layers:
         initial_slot = "0"
         for a in self.axes:
             value = cpp(self.initial[self.step.keys.index(a.key)])
-            slot = "0" if a.choices or a.divisors else (value if not a.low else f"({value} - ({a.low}))")
+            slot = (
+                "0"
+                if a.choices or a.divisors or a.kind == "quotient"
+                else (value if not a.low else f"({value} - ({a.low}))")
+            )
             initial_slot = slot if initial_slot == "0" else f"({initial_slot} * {a.size} + {slot})"
         depth_expr = (
             f"int n2_depth=({pos} - ({start}))*({self.direction});"
@@ -368,14 +389,124 @@ class Layers:
         """
 
 
+def grid_axis(schema, f):
+    """Index a register rounded to multiples of a nondecreasing input scale."""
+    import re
+
+    from continuations import NAME
+
+    match = re.fullmatch(
+        rf"auto ({NAME}) = {f.input} \. ({NAME}) ; (?:std :: )?ranges :: sort \( \1 \) ;(?: \1 \[ 0 \] = 1 ;)?",
+        f.prefix,
+    )
+    check(match)
+    scale, field = match.groups()
+    spec = schema.fields.get(field, {})
+    item = spec.get("element", {})
+    check(
+        item.get("type") in ("int", "int64")
+        and item["min"] > 0
+        and not spec.get("offset")
+        and not spec.get("power_of_two")
+    )
+    check(
+        len(f.params) == 2
+        and f.result in ("int", "long long")
+        and f.params[0][0] == "int"
+        and f.params[1][0] == "long long"
+    )
+    (_, i), (_, h) = f.params
+    check(scale not in (i, h, f.input, f.name, f.self_name))
+    n = f.input + "." + spec["length"]
+    initial, finish = tail(f)
+    check(initial[0] == "0" and isinstance(initial[1], str) and interval(schema, f, initial[1])[0] >= 0)
+    body = parse_block(f.body, f)
+    stop = ("==", i, ("-", n, "1"))
+    check(body[0][:2] == ("if", stop) and not contains(body[0], "child"))
+    step = Step(schema, f, {scale}, body, positive_array=scale)
+    check(step.edges)
+    j, end, direction, depth, bound = rank(step, initial)
+    check(j == 0 and direction == 1 and bound == n and depth < 2**28)
+    next_i = ("+", i, "1")
+    for name, idx, guards in step.accesses:
+        check(name == scale and (idx == i or (idx == next_i and ("u!", stop) in guards)))
+    stride = ("at", scale, next_i)
+    floor = ("-", h, ("%", h, stride))
+    # The image of an interval under floor is an interval because the
+    # stride only increases. A conditional ceil can only extend its top.
+    following = (("u!", stop),)
+    remainder = ("%", h, stride)
+    down = up = False
+    for edge in step.edges:
+        a, b = edge.args
+        check(a == next_i)
+        if b in (floor, ("*", ("/", h, stride), stride)):
+            check(edge.guards == following)
+            down = True
+        else:
+            check(b == ("+", floor, stride))
+            check(edge.guards in (following + (remainder,), following + (("u!", ("u!", remainder)),)))
+            up = True
+    check(down)
+    # At depth t the quotient interval has width <= t: scaling from
+    # stride p to q>=p cannot increase floor(hi*p/q)-floor(lo*p/q).
+    # Rounding up contributes at most one additional slot.
+    seed = initial[1]
+    bump = "+n2_unit[n2_i]-1" if up else ""
+    pre = f"""
+    // 位置ごとに、到達する商の最小値と最大値を求める。
+    vector<__int128> n2_low({n}),n2_high({n}),n2_unit({n},1);
+    n2_low[0]=n2_high[0]={seed};
+    for(int n2_i=1;n2_i<{n};++n2_i){{
+        n2_unit[n2_i]={scale}[n2_i];
+        n2_low[n2_i]=n2_low[n2_i-1]*n2_unit[n2_i-1]/n2_unit[n2_i];
+        n2_high[n2_i]=(n2_high[n2_i-1]*n2_unit[n2_i-1]{bump})/n2_unit[n2_i];
+    }}
+    """
+    axis = Axis(h, 0, depth, "quotient", f"n2_low[{i}]", f"n2_high[{i}]")
+    return Layers(
+        f,
+        step,
+        0,
+        initial,
+        finish,
+        end,
+        1,
+        depth,
+        (axis,),
+        pre,
+        (depth + 1) * (depth.bit_length() + 5),
+        64 * (depth + 1),
+        "nondecreasing grid",
+    )
+
+
+def phase_order(step, j):
+    """A same-layer dependency must always target the opposite fixed phase."""
+    same = [edge for edge in step.edges if edge.args[j] == step.keys[j]]
+    if not same:
+        return None
+    check(len(step.keys) == 2)
+    k = 1 - j
+    typ, key = step.f.params[k]
+    check(typ == "bool")
+    for target, guard in [("true", ("u!", key)), ("false", key)]:
+        if all(guard in edge.guards and edge.args[k] == target for edge in same):
+            return target
+    raise Unsupported
+
+
 def rank(step, initial):
     f = step.f
     for j, (typ, key) in enumerate(f.params):
         if typ != "int":
             continue
         for direction, op in [(1, "+"), (-1, "-")]:
-            if not all(e.args[j] == (op, key, "1") for e in step.edges):
+            if not all(e.args[j] in (key, (op, key, "1")) for e in step.edges) or all(
+                e.args[j] == key for e in step.edges
+            ):
                 continue
+            phase_order(step, j)
             begin = initial[j]
             for node in step.body:
                 if (
@@ -413,6 +544,90 @@ def rank(step, initial):
     raise Unsupported
 
 
+def bounded_axes(step, initial, finish, pre, transform, space, work):
+    """Infer the product order of cursors and the support of local resources."""
+    f = step.f
+    check(all(t == "int" for t, k in f.params) and not step.accesses and not step.buckets)
+    cond = step.body[0]
+    check(cond[0] == "if" and len(cond[2]) == 1 and cond[2][0][0] == "return" and not has_child(cond))
+
+    def clauses(e):
+        if isinstance(e, tuple) and e[0] == "||":
+            yield from clauses(e[1])
+            yield from clauses(e[2])
+        else:
+            yield e
+
+    cursors = {}
+    for test in clauses(cond[1]):
+        check(isinstance(test, tuple) and test[0] in ("==", ">", ">="))
+        op, key, end = test
+        check(key in step.keys and key not in cursors and (end in step.inputs or literal(end)))
+        lo, hi = interval(step.schema, f, end)
+        seed = initial[step.keys.index(key)]
+        check(literal(seed) or seed in step.inputs)
+        start, upper = interval(step.schema, f, seed)
+        check(0 <= start <= upper <= lo <= hi < 2**30)
+        cursors[key] = Axis(
+            key, start, hi + int(op == ">"), "cursor", seed, end + (" + 1" if op == ">" else "")
+        )
+    check(len(cursors) >= 2)
+    for edge in step.edges:
+        check(("u!", cond[1]) in edge.guards)
+        advance = False
+        for a, b in zip(step.keys, edge.args, strict=True):
+            if a in cursors and b != a:
+                check(b == ("+", a, "1"))
+                advance = True
+        check(advance)
+    extra = []
+    for j, key in enumerate(step.keys):
+        if key in cursors:
+            continue
+        limit = number(initial[j])
+        check(0 <= limit < 2**28)
+        for edge in step.edges:
+            v = edge.args[j]
+            if v == key:
+                continue
+            if literal(v):
+                check(0 <= number(v) < 2**28)
+                limit = max(limit, number(v))
+            else:
+                check(v == ("+", key, "1"))
+                caps = [
+                    number(e[2])
+                    for e in edge.guards
+                    if isinstance(e, tuple) and e[:2] == ("<", key) and literal(e[2])
+                ]
+                check(caps and 0 < min(caps) < 2**28)
+                limit = max(limit, min(caps))
+        extra.append(Axis(key, 0, limit, "resource", "0", str(limit)))
+    for stmt in step.body:
+        if stmt[0] == "join":
+            check(set(stmt[3]) == set(cursors))
+            work *= 1 + prod(a.size for a in extra) * (step.work + 1)
+    # Only the largest coordinate needs two rows. Traverse all remaining
+    # cursors in reverse product order before enumerating resources.
+    outer = max(cursors.values(), key=lambda a: a.size)
+    axes = tuple(a for a in cursors.values() if a != outer) + tuple(extra)
+    return Layers(
+        f,
+        step,
+        step.keys.index(outer.key),
+        initial,
+        finish,
+        outer.right,
+        1,
+        outer.size - 1,
+        axes,
+        pre,
+        work,
+        space,
+        transform or "monotone cursors",
+    )
+
+
 def cursors(step, initial, finish):
     """Prove that every edge advances a nonempty subset of bounded input cursors."""
     f = step.f
@@ -448,6 +663,8 @@ def layered(schema, source):
     from layer_ir import uncached
     from layer_rules import index_scan, range_plan
 
+    if "vector < " + f.result + " > " in f.prefix and "auto & " in f.body and "< 0 )" in f.body:
+        return dense_layers(schema, f)
     if schema.kind == "real":
         check(not f.prefix and len(f.params) > 1)
     if len(f.params) == 1 and " / " in f.body and not f.prefix.startswith(("array ", "string ", "auto ")):
@@ -455,6 +672,15 @@ def layered(schema, source):
 
         return division(schema, f)
     f = uncached(f)
+    if "for (" in f.body and len(f.params) == 2 and schema.kind == "int64":
+        from support_axis import support_axis
+
+        try:
+            return support_axis(schema, f)
+        except Unsupported:
+            pass
+    if "ranges :: sort" in f.prefix:
+        return grid_axis(schema, f)
     if f.prefix.startswith(("array ", "string ", "auto ")):
         from frontier import frontier
 
@@ -463,6 +689,13 @@ def layered(schema, source):
     initial, finish = tail(f)
     check(all(isinstance(e, str) for e in initial))
     body = parse_block(f.body, f)
+    if schema.kind == "modular" and len(f.params) == 3 and not constants:
+        from layer_rules import reflected_counter
+
+        try:
+            return reflected_counter(schema, f, initial, finish, body)
+        except (Unsupported, IndexError, TypeError, ValueError):
+            pass
     starts = set()
     if any(stmt[0] == "range" for stmt in body):
         if schema.kind == "modular":
@@ -498,8 +731,14 @@ def layered(schema, source):
     try:
         j, end, direction, depth, bound = rank(step, initial)
     except Unsupported:
-        check(not pre and not starts)
-        return cursors(step, initial, finish)
+        check(not starts)
+        if not pre:
+            try:
+                return cursors(step, initial, finish)
+            except Unsupported:
+                pass
+        check(not pre or transform == "equality index")
+        return bounded_axes(step, initial, finish, pre, transform, space, work)
     for arr, index in step.reads:
         if arr.startswith('"'):
             check(
@@ -514,6 +753,11 @@ def layered(schema, source):
         check(f.input + "." + field["length"] == length)
         check(direction == 1)
     axes = tuple(infer_axis(step, k, v, step.keys[j], depth) for k, v in enumerate(initial) if k != j)
+    check(transform != "equality index")
+    if target := phase_order(step, j):
+        check(len(axes) == 1 and not transform)
+        axes = (Axis(axes[0].key, 0, 1, "phase", target, "false" if target == "true" else "true"),)
+        transform = "ordered phases"
     for a in axes:
         if a.divisors:
             work += a.size * len(a.divisors)
@@ -553,7 +797,91 @@ def layered(schema, source):
 
 
 def detect(schema, source):
+    if "for" in source and "%" in source and not schema.lengths:
+        from range_fold import interval_blocks
+
+        try:
+            return interval_blocks(schema, source)
+        except (Unsupported, RecursionError, ValueError, IndexError):
+            pass
+    if schema.kind == "modular" and "for" in source:
+        from range_fold import normalized_sum
+
+        try:
+            return normalized_sum(schema, source)
+        except (Unsupported, RecursionError):
+            pass
     try:
         return layered(schema, source)
     except (Unsupported, RecursionError):
         return None
+
+
+def dense_layers(s, f):
+    """Verify a flattened memo layout before recovering the product order."""
+    import re
+    from dataclasses import replace
+
+    from continuations import NAME
+
+    initial, finish = tail(f)
+    check(len(initial) == len(f.params) >= 2 and all(isinstance(x, str) for x in initial))
+    keys = [k for _, k in f.params]
+    # Only an entry guard excluding the all-zero seed can justify dividing by
+    # a sum of nonnegative coordinates that may individually start at zero.
+    m = re.fullmatch(
+        rf"(.*?)vector < {f.result} > ({NAME}) \( ([0-9]{{1,10}}(?: \* [0-9]{{1,10}}){{0,6}}) , - 1 \) ;",
+        f.prefix,
+    )
+    check(m)
+    guard, table, size = m.groups()
+    check(table not in keys and table not in (f.input, f.self_name, f.name))
+    sizes = size.split(" * ")
+    capacity = prod(number(v) for v in sizes)
+    check(0 < capacity < 2**31)
+    starts = [interval(s, f, x) for x in initial]
+    check(all(lo >= 0 for lo, _ in starts))
+    if guard:
+        check(all(x.startswith(f.input + ".") for x in initial))
+        expected = " && ".join("! " + x.replace(".", " . ") for x in initial)
+        check(guard == f"if ( {expected} ) return 0 ; ")
+    match = re.fullmatch(
+        rf"(.+?) auto & ({NAME}) = {table} \[ ([^\[\]]+) \] ; if \( \2 < 0 \) \2 = ([^;]+) ; return \2 ;",
+        f.body,
+    )
+    check(match)
+    base, alias, index, expr = match.groups()
+    check(alias not in keys and alias not in (table, f.input, f.name, f.self_name))
+    body = base + " return " + expr + " ;"
+    check(not re.search(rf"\b(?:{table}|{alias})\b", body + " " + f.tail))
+    strides = {}
+    for item in index.split(" + "):
+        term = re.fullmatch(rf"({NAME})(?: \* ([0-9]{{1,10}}))?", item)
+        check(term and term[1] in keys and term[1] not in strides)
+        strides[term[1]] = number(term[2] or "1")
+    check(set(strides) == set(keys))
+    f = replace(f, prefix="", body=body)
+    nodes = parse_block(body, f)
+    positive = None
+    if guard or any(t[0] > 0 for t in starts):
+        positive = keys[0]
+        for name in keys[1:]:
+            positive = ("+", positive, name)
+    step = Step(s, f, set(), nodes, positive_sum=positive)
+    check(step.edges and len(nodes) == 2 and not step.reads)
+    layers = bounded_axes(step, initial, finish, guard, "dense memo", 0, 0)
+    # Each recursive call advances at least one cursor. No resource
+    # coordinates may reset and invalidate the lower bound on the sum.
+    check(all(a.kind == "cursor" for a in layers.axes))
+    last = {a.key: a.high for a in layers.axes}
+    last[keys[layers.layer]] = interval(s, f, initial[layers.layer])[0] + layers.depth
+    check(sum(last.values()) < 2**31)
+    # The span of all faster axes fits strictly below the next stride.
+    offset = span = 0
+    for k in sorted(keys, key=strides.get):
+        lo = starts[keys.index(k)][0]
+        check(strides[k] > span)
+        offset += strides[k] * last[k]
+        span += strides[k] * (last[k] - lo)
+    check(offset < capacity)
+    return layers

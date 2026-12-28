@@ -271,3 +271,160 @@ def products(schema):
                         if item["type"] in ("int", "int64") and item["min"] >= 0:
                             for algebra in (Algebra.MIN, Algebra.MAX):
                                 yield Product(name, n, width, k, shift, score, algebra, 0)
+
+
+@dataclass(frozen=True)
+class Valuations:
+    size: str
+    steps: str
+    mod: int
+    exponents: tuple
+
+    def describe(self):
+        return {"topology": "prime-product", "operator": "valuation-paths", **asdict(self)}
+
+    def evaluate(self, x):
+        # Interpret steps as signed increments, tracking the running minimum.
+        n = x[self.size]
+        left, inside, right = self.exponents
+        factors = {}
+        for i, t in enumerate(x[self.steps]):
+            p = 2
+            while t > 1:
+                if p * p > t:
+                    p = t
+                while t % p == 0:
+                    factors.setdefault(p, [0] * (n - 1))[i] += 1
+                    t //= p
+                p += 1
+        result = 1
+        for p, steps in factors.items():
+            dp = {(0, 0): 1}
+            for i, e in enumerate(steps):
+                out = {}
+                power = right if i == n - 2 else inside
+                for (height, minimum), v in dp.items():
+                    for h in {height + e, height - e}:
+                        low = min(minimum, h)
+                        key = h, low
+                        scale = (h - low) * power + (minimum - low) * (left + i * inside)
+                        out[key] = (out.get(key, 0) + v * pow(p, scale, self.mod)) % self.mod
+                dp = out
+            result = result * sum(dp.values()) % self.mod
+        return result
+
+    def plans(self, s):
+        n = s.fields[self.size]["max"]
+        u = s.fields[self.steps]["element"]["max"]
+        d = (n - 1) * (u.bit_length() - 1)
+        cells = 10 * (d + 1) + n * min(u, d) + 16 * min(u, d)
+        yield Plan(
+            "valuation-paths",
+            "O(N² log U + N sqrt U)",
+            12 * n * (d + 1) + n * int(u**0.5),
+            cells,
+            s.input_bytes() + 8 * cells + 65536,
+            "modint",
+            ("independent primes", "minimum height zero"),
+        )
+
+    def cpp(self, plan):
+        l, m, r = self.exponents
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using mint=atcoder::static_modint<{self.mod}>;
+            int n=x.{self.size};
+            map<int,vector<int>> factors;
+            // 素数ごとに隣り合う指数の差を取り出す。
+            for(int i=1;i<n;++i){{
+                int v=x.{self.steps}[i-1];
+                for(int p=2;v>1;++p){{
+                    if(p>v/p)p=v;
+                    if(v%p)continue;
+                    auto& e=factors[p];
+                    if(e.empty())e.resize(n);
+                    while(v%p==0)++e[i],v/=p;
+                }}
+            }}
+            mint ans=1;
+            for(auto& [p,e]:factors){{
+                int limit=accumulate(e.begin(),e.end(),0);
+                // 最小値を 0 にそろえた列は、差の絶対値の総和を超えない。
+                using Row=array<mint,2>;
+                vector<Row> dp(limit+1),next(limit+1);
+                for(int i=0;i<n;++i){{
+                    mint ratio=mint(p).pow(i==0?{l}:i+1==n?{r}:{m}),weight=1;
+                    fill(next.begin(),next.end(),Row{{}});
+                    for(int j=0;j<=limit;++j,weight*=ratio){{
+                        if(!i)next[j][j==0]=weight;
+                        else for(int hit=0;hit<2;++hit){{
+                            mint v=0;
+                            if(j>=e[i])v+=dp[j-e[i]][hit];
+                            if(e[i] && j+e[i]<=limit)v+=dp[j+e[i]][hit];
+                            next[j][hit||j==0]+=v*weight;
+                        }}
+                    }}
+                    dp.swap(next);
+                }}
+                // 0 を一度でも通った列だけを集計する。
+                mint sum=0;
+                for(auto v:dp)sum+=v[1];
+                ans*=sum;
+            }}
+            return ans.val();
+        }}"""
+
+
+def infer_valuations(s, oracle, seed, log):
+    from itertools import product
+
+    from identify import identify
+
+    if (
+        s.kind != "modular"
+        or s.missing is not None
+        or len(s.lengths) != 1
+        or len(s.fields) != 2
+        or s.domain.cases
+        or s.domain.constraints
+        or not 1000 < s.output["modulus"] < 2**31
+    ):
+        return []
+    (n,) = s.lengths
+    (a,) = s.fields.keys() - {n}
+    f = s.fields[a]
+    if (
+        f.get("offset") != -1
+        or f.get("element", {}).get("type") not in ("int", "int64")
+        or f["element"]["min"] != 1
+        or f["element"]["max"] > 10**7
+        or s.fields[n]["min"] < 2
+        or s.small_bounds(n)[0] != 2
+        or not 5 <= s.small_bounds(n)[1] <= 18
+        or s.small_bounds(a + "[$i]")[0] != 1
+        or s.small_bounds(a + "[$i]")[1] < 6
+    ):
+        return []
+    p = s.output["modulus"]
+
+    def point(row):
+        return {n: len(row) + 1, a: row}
+
+    if oracle.ask(point([1])) != 1:
+        return []
+    # A single prime at one boundary leaves exactly two orientations.
+    # Moving it isolates successive partial sums of the unknown weights.
+    options = list(product(range(5), repeat=3))
+    for t, i, v in ((2, 1, 2), (3, 1, 2), (3, 2, 2), (4, 1, 3), (4, 3, 3)):
+        y = oracle.ask(point([1] * (i - 1) + [v] + [1] * (t - i - 1)))
+        options = [
+            (l, m, r)
+            for l, m, r in options
+            if (pow(v, l + (i - 1) * m, p) + pow(v, r + (t - i - 1) * m, p)) % p == y
+        ]
+        if not options:
+            return []
+    probes = [point(list(w)) for w in product((1, 2, 3, 4, 6), repeat=2)]
+    probes.extend(point(w) for w in ([2, 3, 6], [4, 6, 2], [1, 2, 1, 3], [4, 2, 2, 4]))
+    return identify(s, oracle, [Valuations(n, a, p, e) for e in options], probes, log)

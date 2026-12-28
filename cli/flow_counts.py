@@ -222,3 +222,119 @@ def binomial_plan(ir, s):
         axes,
         body,
     )
+
+
+def multiplicities(ir, s):
+    """Schedule commuting translations by their multiplicities.
+
+    Guards need not commute. Test them in the original order at each
+    reconstructed state, never multiply by the number of permutations.
+    """
+    from math import comb
+
+    from choice_ir import bounds, walk
+    from flow_plan import order
+
+    check(ir.plain and not ir.excluded_constant_paths and ir.controller is None)
+    check(ir.reduction == "count" and s.kind == "modular" and ir.default == 0)
+    layer = order(ir, s)
+    d = len(ir.edges)
+    check(2 <= d <= 8 and all(e.domain is None and not e.weight for e in ir.edges))
+    check(layer.active)
+    n = layer.n
+    width = (n + 1) ** (d - 1)
+    check(width < 1 << 29)
+    names = [f"c{j}" for j in range(d)]
+    outer = "+".join(names[:-1])
+    loops = "".join(f"for(int {k}=0;{'+'.join(names[: j + 1])}<=i;++{k})" for j, k in enumerate(names[:-1]))
+    rows = [f"[[maybe_unused]] long long {ir.keys[layer.clock]}={cpp(layer.pos)};"]
+    ranges = {ir.keys[layer.clock]: (0, n)}
+    for j in layer.active:
+        k = ir.keys[j]
+        deltas = [increment(e.dest[j], k) if e.dest[j] != k else 0 for e in ir.edges]
+        check(all(invariant(e) for e in [ir.initial[j], *deltas]))
+        low, high = limit(s, ir.initial[j])
+        lo, hi = zip(*(limit(s, t) for t in deltas), strict=True)
+        # The nonnegative multiplicities have sum at most n, including
+        # intermediate partial sums while reconstructing the register.
+        interval = low + n * min(0, *lo), high + n * max(0, *hi)
+        check(-(1 << 62) < interval[0] <= interval[1] < 1 << 62)
+        ranges[k] = interval
+        terms = [cpp(ir.initial[j])] + [
+            f"{name}*({cpp(step)})" for name, step in zip(names, deltas, strict=True) if step
+        ]
+        rows.append(f"long long {k}={'+'.join(terms)};")
+
+    def checked(e):
+        check(not any(op(t) in ("item", "cell", "member", "lookup") for t in walk(e)))
+        bounds(e, s, n, ranges)
+        return cpp(e)
+
+    index = names[0]
+    for k in names[1:-1]:
+        index = f"({index})*(n+1)+{k}"
+    setup = []
+    gates = [f"!({checked(e)})" for e in ir.preconditions]
+    cost = storage = 0
+    for j, (field, pairs) in enumerate(ir.exclusions):
+        count = s.fields[s.fields[field]["length"]]["max"]
+        check(count < 1 << 30)
+        store = f"blocked{j}"
+        coords = ", ".join("r." + attr if attr else "r" for attr, _ in pairs)
+        keys = ", ".join(k for _, k in pairs)
+        setup.append(f"""
+            vector<array<long long,{len(pairs)}>> {store};
+            {store}.reserve(x.{field}.size());
+            for(const auto& r:x.{field}){store}.push_back({{{coords}}});
+            sort({store}.begin(),{store}.end());
+        """)
+        gates.append(f"binary_search({store}.begin(),{store}.end(),array<long long,{len(pairs)}>{{{keys}}})")
+        cost += (count.bit_length() + 1) * len(pairs)
+        storage += count * len(pairs)
+    gate = f"if({'||'.join(gates)}){{dp[id]=0;continue;}}" if gates else ""
+    moves = []
+    for j, e in enumerate(ir.edges):
+        shift = "*".join(["(n+1)"] * (d - 2 - j)) or "1"
+        target = "id" if j == d - 1 else f"id+{shift}"
+        cond = "&&".join(checked(g) for g in e.guards)
+        moves.append((f"if({cond})" if cond else "") + f"v+=dp[{target}];")
+    code = f"""#include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{s.output["modulus"]}>;
+            const int n={cpp(layer.size)};
+            {"// 禁止条件を照合できるように行を辞書順に並べる。" if setup else ""}
+            {"".join(setup)}
+            vector<Mint> dp({"*".join(["(n+1)"] * (d - 1))});
+            // 各操作の回数から現在の状態を復元する。最後の回数は合計から決まる。
+            for(int i=n;i>=0;--i){{
+                {loops}{{
+                    [[maybe_unused]] int {names[-1]}=i-({outer});
+                    int id={index};
+                    {"".join(rows)}
+                    {gate}
+                    if(i==n){{dp[id]={checked(ir.payoff)};continue;}}
+                    // 子の添字は現在の添字以上なので、昇順なら同じ配列を再利用できる。
+                    Mint v=0;
+                    {"".join(moves)}
+                    dp[id]=v;
+                }}
+            }}
+            return dp[0].val();
+        }}"""
+    work = comb(n + d, d) * (cost + 2 * d * (1 + len(layer.active)) + 6) + storage * 32
+    return machine(
+        s,
+        ir,
+        "flow-multiplicities",
+        "O(binomial(N+D,D) (D R + log(M+1)) + M log(M+1))",
+        work,
+        width + storage,
+        4 * width + 8 * storage,
+        [
+            "translation increments independent of state",
+            "guards tested before aggregation",
+            "one count determined by the clock",
+        ],
+        ["各遷移を選んだ回数"],
+        code,
+    )

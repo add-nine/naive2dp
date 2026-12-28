@@ -1,0 +1,64 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    $TREE
+    // 番号 k を親に渡す部分木には少なくとも 2^(k-1) 頂点が必要。
+    vector<vector<Mint>> message(n);
+    vector<int> size(n,1);
+    Mint ans=Mint(n)*$SINGLE;
+    for(int idx=n-1;idx>=0;--idx){
+        int v=order[idx];
+        vector<int> children;
+        for(int u:g[v])if(parent[u]==v){
+            size[v]+=size[u];
+            children.push_back(u);
+        }
+        sort(children.begin(),children.end(),[&](int a,int b){return size[a]<size[b];});
+        int heavy=-1;
+        if(!children.empty()){
+            heavy=children.back();
+            children.pop_back();
+        }
+
+        // 使った番号の集合を持つ。小さい子から加えて必要な分だけ表を広げる。
+        vector<Mint> dp{1};
+        for(int u:children){
+            int d=message[u].size(),width=dp.size();
+            dp.resize(max(width,1<<d));
+            for(int mask=width-1;mask>=0;--mask){
+                if(!dp[mask].val())continue;
+                for(int bits=((1<<d)-1)&~mask;bits;bits&=bits-1){
+                    int k=countr_zero((unsigned)bits);
+                    dp[mask|(1<<k)]+=dp[mask]*message[u][k];
+                }
+            }
+        }
+        // 最大の子については、必要な集合から番号を一つ外して参照する。
+        auto match=[&](int mask){
+            Mint sum=mask<(int)dp.size()?dp[mask]:Mint(0);
+            if(heavy>=0){
+                for(int bits=mask;bits;bits&=bits-1){
+                    int k=countr_zero((unsigned)bits);
+                    int other=mask^(1<<k);
+                    if(k<(int)message[heavy].size()&&other<(int)dp.size())
+                        sum+=message[heavy][k]*dp[other];
+                }
+            }
+            return sum;
+        };
+        // 番号がそろったものはここで数え、一つ足りないものは親へ送る。
+        int d=min(bit_width((unsigned)size[v]),1+bit_width((unsigned)dp.size()));
+        message[v].resize(d);
+        for(int r=1;r<=d;++r){
+            int full=(1<<r)-1;
+            if(r<d)ans+=match(full);
+            Mint w=$FIRST;
+            for(int k=0;k<r;++k){
+                message[v][k]+=w*match(full^(1<<k));
+                w*=$RATIO;
+            }
+        }
+        while(!message[v].empty()&&!message[v].back().val())message[v].pop_back();
+    }
+    return ans.val();
+}

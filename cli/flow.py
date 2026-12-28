@@ -11,13 +11,21 @@ from flow_algebra import (
     progression,
     xor_extremum,
     xor_preimage,
+    zeta_power,
 )
-from flow_counts import WeightedSum, binomial_plan
+from flow_constraints import Groups, System, min_cost
+from flow_counts import WeightedSum, binomial_plan, multiplicities
 from flow_eliminate import cumulative, threshold
 from flow_ir import Relation
 from flow_loops import binary, digits
 from flow_memory import Neighbors, Relaxation, worklist
-from flow_permutation import Assignment, assignment_table, endpoints, extract
+from flow_permutation import (
+    Assignment,
+    assignment_table,
+    band_assignment,
+    endpoints,
+    extract,
+)
 from flow_plan import additive, homogeneous, monotone_mask, order
 from flow_projection import project  # noqa: F401
 from flow_ranges import ranges
@@ -45,6 +53,14 @@ def analyze(s, src, record):
         return None
     reader = None
     try:
+        if "map" in src and "&&" in src:
+            from recursive_ir import without_memo
+
+            try:
+                src = without_memo(s, src)
+                record["memo"] = "full argument key"
+            except DECLINED:
+                pass
         reader = Analysis(s, src)
         result = extract(reader) if any(n.type == "do_statement" for n in reader.body) else reader.analyze()
         if isinstance(result, tuple):
@@ -52,7 +68,9 @@ def analyze(s, src, record):
                 result = binary(result, s)
             except DECLINED:
                 pass
-        if isinstance(result, Relaxation):
+        if isinstance(result, System):
+            record.update(stage="constraints", modulus=result.modulus, changes=len(result.changes))
+        elif isinstance(result, Relaxation):
             record.update(stage="relaxation", dimensions=len(result.shape))
         elif isinstance(result, Assignment):
             record.update(stage="assignment")
@@ -97,6 +115,13 @@ def schedules(
         except DECLINED:
             return
 
+    if isinstance(ir, Relation) and ir.exclusions:
+        # All other schedules must explicitly account for set filters
+        # before they can consume this form.
+        yield from try_rule(multiplicities, ir)
+        return
+    if isinstance(ir, (Assignment, Relation)):
+        yield from try_rule(band_assignment, ir)
     if isinstance(ir, Assignment) and not ir.accept:
         yield from try_rule(assignment_table, ir)
         yield from try_rule(endpoints, ir)
@@ -104,9 +129,12 @@ def schedules(
     if isinstance(ir, tuple):
         yield from try_rule(digits, ir)
         return
-    if not isinstance(ir, (Relation, Assignment, Relaxation)):
+    if not isinstance(ir, (Relation, Assignment, Relaxation, System)):
         return
     if isinstance(ir, Relation) and ir.plain and not ir.excluded_constant_paths:
+        from flow_sets import exchangeable
+
+        yield from try_rule(exchangeable, ir, remaining)
         yield from try_rule(monotone_mask, ir)
     if isinstance(ir, Relation) and ir.excluded_constant_paths:
         try:
@@ -116,13 +144,17 @@ def schedules(
         return
 
     def lower(form, layer):
-        if isinstance(form, WeightedSum):
+        if isinstance(form, Groups):
+            yield from try_rule(min_cost, form)
+        elif isinstance(form, WeightedSum):
             yield from try_rule(binomial_plan, form)
         elif isinstance(form, Neighbors):
             yield from try_rule(worklist, form)
         if not isinstance(form, Form) or layer is None:
             return
         eq = form.ir
+        if form.measure is None and eq.reduction == "count":
+            yield from try_rule(zeta_power, eq, layer)
         if form.power:
             yield from try_rule(doubling, form, layer)
         elif form.thin:
@@ -131,6 +163,7 @@ def schedules(
             if eq.reduction in ("count", "any") and not eq.controller:
                 yield from try_rule(rolling, eq, layer)
         elif form.measure is None and eq.plain:
+            yield from try_rule(multiplicities, eq)
             if translate is not None:
                 try:
                     translate(additive(eq, s, layer))

@@ -1,0 +1,78 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<@MOD>;
+    constexpr int d=@D,states=1<<(2*d);
+    const string pattern=@PATTERN;
+    const string& w=x.@WORD;
+    int m=int(w.size())-d;
+    if(m<=0||x.@LIMIT==0)return 1;
+
+    // 上書きされた各文字から、それを最後に書いた操作の開始位置が一意に決まる。
+    vector<int> need(m),after(m),prior(m),own(m);
+    vector<vector<int>> back(m);
+    vector<int> ready;
+    for(int i=0;i<m;++i){
+        for(int j=0;j<=d;++j){
+            auto at=pattern.find(w[i+j]);
+            if(at==string::npos){++need[i];continue;}
+            int v=i+j-int(at);
+            if(v==i){
+                ++own[i];
+                continue;
+            }
+            ++need[i];
+            if(0<=v&&v<m){
+                back[v].push_back(i);
+                after[i]|=1<<(d+i-v);
+                prior[v]|=1<<(d+v-i);
+            }
+        }
+        if(!need[i])ready.push_back(i);
+    }
+
+    // 後続の操作が全て実行できる開始位置だけを残す。循環と範囲外は除かれる。
+    int free_cells=0;
+    for(int j=0;j<int(ready.size());++j){
+        int v=ready[j];
+        free_cells+=own[v];
+        for(int u:back[v])if(!--need[u])ready.push_back(u);
+    }
+    if(x.@LIMIT>=int(ready.size()))return Mint(@Q).pow(free_cells).val();
+
+    // 直近の開始位置の選択と、使った操作数だけを持つ。
+    int k=x.@LIMIT;
+    vector dp(states,vector<Mint>(k+1)),next=dp;
+    vector<int> active={0},touched;
+    vector<bool> live(states);
+    dp[0][0]=1;
+    for(int i=0;i<m+d;++i){
+        int v=i-d;
+        Mint ways=v<0?1:Mint(@Q).pow(own[v]);
+        touched.clear();
+        for(int s:active){
+            int cap=i<m&&!need[i];
+            for(int bit=0;bit<=cap;++bit){
+                int z=2*s+bit,t=z%states;
+                Mint factor=1;
+                if(v>=0&&(z>>d&1)){
+                    if((z&after[v])!=after[v])continue;
+                    // 先行操作に必要とされていない場合は、少なくとも一文字が変化する。
+                    factor=ways-int(!(z&prior[v]));
+                }
+                if(!live[t]){
+                    live[t]=true;
+                    touched.push_back(t);
+                    fill_n(next[t].begin(),min(i+1,k)+1,Mint(0));
+                }
+                for(int j=0;j<=min(i,k-bit);++j)next[t][j+bit]+=dp[s][j]*factor;
+            }
+        }
+        for(int t:touched)live[t]=false;
+        active.swap(touched);
+        dp.swap(next);
+    }
+    Mint ans=0;
+    for(int s:active)ans=accumulate(dp[s].begin(),dp[s].end(),ans);
+    return ans.val();
+}

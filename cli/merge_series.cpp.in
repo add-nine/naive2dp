@@ -1,0 +1,44 @@
+#include <atcoder/dsu>
+#include <atcoder/modint>
+
+Answer solve(const Input& x) {
+    using Mint = atcoder::static_modint<$mod>;
+    using Poly = vector<Mint>;
+    int n = x.$n, k = min<long long>(n, x.$k);
+    auto edges = x.$edges;
+    sort(edges.begin(), edges.end(), [](const auto& l, const auto& r){return l.$w $cmp r.$w;});
+    // 連結成分ごとの分布を掛け合わせる。上限を超えた次数は使わない。
+    auto product = [&](const Poly& a, const Poly& b){
+        int size = min<int>(k+1, ssize(a)+ssize(b)-1);
+        Poly f(size);
+        for (int i=0;i<ssize(a);++i)
+            for (int j=0;j<ssize(b) && i+j<size;++j)
+                f[i+j] += a[i]*b[j];
+        return f;
+    };
+    atcoder::dsu uf(n);
+    vector<Poly> dp(n, Poly{1,$leaf});
+    vector<int> arity(n,1);
+    for (int l=0,r;l<ssize(edges);l=r) {
+        // 同じ重みの辺を全てつないでから、合流による寄与を一度ずつ加える。
+        for (r=l;r<ssize(edges) && edges[r].$w==edges[l].$w;++r) {
+            int u=uf.leader(edges[r].$a-1), v=uf.leader(edges[r].$b-1);
+            if (u==v) continue;
+            if (uf.merge(u,v)!=u) swap(u,v);
+            dp[u]=product(dp[u],dp[v]);
+            Poly().swap(dp[v]);
+            arity[u]+=arity[v];
+        }
+        for (int i=l;i<r;++i) {
+            int v=uf.leader(edges[i].$a-1);
+            if (arity[v]<2) continue;
+            dp[v][1]+=$gain;
+            int d=$degree;
+            if (d<=k) dp[v][d]+=$correction;
+            arity[v]=1;
+        }
+    }
+    Poly ans{1};
+    for (int i=0;i<n;++i) if (uf.leader(i)==i) ans=product(ans,dp[i]);
+    $answer
+}

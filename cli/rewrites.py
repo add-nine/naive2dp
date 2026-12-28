@@ -3,6 +3,7 @@
 from block_cost import BlockCost
 from chain_memory import ChainMemory
 from indexed import Algebra, Move, Scan
+from isotonic import Projection
 from label_path import LabelPath
 from marginals import Marginals
 from occurrence import Occurrence
@@ -25,6 +26,7 @@ def obligations(model, plan):
             Scan,
             Quotient,
             Projected,
+            Projection,
             ChainMemory,
             Occurrence,
             Strides,
@@ -67,6 +69,47 @@ def obligations(model, plan):
             )
 
     w, k, s, a, b, c = z3.Ints("weight capacity index a b continuation")
+    if isinstance(model, Projection):
+        if model.drift:
+            rise, fall, _ = model.drift
+            step = rise * z3.If(a < b, b - a, 0) + fall * z3.If(a > b, a - b, 0)
+            check("subtract the cumulative lower bound", [], (w - k >= step) == (w - s - step >= k - s))
+            if rise:
+                check("both shifted targets move down", [], z3.And(-step <= 0, b - step <= a))
+                check(
+                    "uncross ordered decisions against descending targets",
+                    [a >= b, k <= w],
+                    z3.Abs(a - k) + z3.Abs(b - w) >= z3.Abs(a - w) + z3.Abs(b - k),
+                )
+            else:
+                check(
+                    "interval loss identity",
+                    [a <= b],
+                    z3.Abs(a - k) + z3.Abs(b - k) == b - a + 2 * z3.If(k < a, a - k, z3.If(k > b, k - b, 0)),
+                )
+            return proofs
+        if not model.order:
+            check(
+                "uncross two assignments at no additional cost",
+                [a <= b, s <= w],
+                z3.Abs(a - s) + z3.Abs(b - w) <= z3.Abs(a - w) + z3.Abs(b - s),
+            )
+        d = model.gap.distance
+        check(
+            "a fixed gap becomes a shared origin" if model.gap.exact else "a minimum gap becomes an order",
+            [],
+            ((b - a == d) == (b - (k + 1) * d == a - k * d))
+            if model.gap.exact
+            else ((b - a >= d) == (b - (k + 1) * d >= a - k * d)),
+        )
+        if model.label:
+            width = (k - 1) * d + model.separation
+            check(
+                "block width accounts for the internal and external gaps",
+                [k >= 1],
+                (a + (k - 1) * d + model.separation <= b) == (a - s <= b - (s + width)),
+            )
+        return proofs
     if isinstance(model, (WindowFold, Deletion)):
         circular = isinstance(model, WindowFold) and model.circular
         if isinstance(model, Deletion):
@@ -383,6 +426,9 @@ def obligations(model, plan):
                     (s + w) % d == (s % d + w) % d,
                 )
         return proofs
+    if plan.schedule == "dominating-bits":
+        check("the highest differing weight determines order", [a >= 0, b >= 0, w > a, w > b], a < w + b)
+        check("declining a feasible weight frees the entire prefix", [s >= 0, w > s, k >= w], k >= s)
     if plan.schedule in ("capacity", "bitset", "value"):
         if model.move != Move.SHIFT or model.states != 1 or model.costs[0] or model.weight.minimum < 0:
             raise ValueError("invalid in-place transition")

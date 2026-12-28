@@ -1,0 +1,42 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    int n=x.$N;
+    long long end=1LL*x.$M+$ADD,target=x.$X,size=1;
+    if(end<=$LOW)return 0;
+    while(size<end)size*=2;
+    if(target>=size)return 0;
+
+    // 同じ値の使用回数を数える級数を F とする。F(z) と F(-z) の積の対数微分を使う。
+    const vector<Mint> num={$U},den={$D};
+    vector<Mint> inv(n+1),f(n+1);
+    inv[1]=1;
+    for(int i=2;i<=n;++i)inv[i]=-Mint(Mint::mod()/i)*inv[Mint::mod()%i];
+    auto count=[&](long long balance){
+        // 符号が正と負の個数の和と差から、積の n 次係数を求める。
+        auto a=num;
+        for(int j=0;j<int(a.size());++j)a[j]*=j%2?end-$LOW:balance;
+        f[0]=1;
+        for(int i=1;i<=n;++i){
+            Mint v=0;
+            for(int j=0;j<int(a.size()) && j<i;++j)v+=a[j]*f[i-1-j];
+            for(int j=2;j<int(den.size()) && j<i;j+=2)v-=den[j]*(i-j)*f[i-j];
+            f[i]=v*inv[i];
+        }
+        return f[n];
+    };
+
+    // Walsh 変換の添字を最下位の 1 で分ける。周期を埋めた部分の符号の和は 0。
+    Mint ans=count(end-$LOW);
+    for(long long b=1;b<size;b*=2){
+        long long r=end%(2*b),tail=min(r,2*b-r);
+        auto hi=target/(2*b);
+        int all=hi==0,sign=hi==end/(2*b);
+        Mint total=(target&b)?-Mint(size/(2*b)):Mint(size/(2*b));
+        // 上位ビットを全て足すと、一致する場合の項だけが残る。
+        if(all+sign)ans+=total*(all+sign)*count(tail-$LOW)/2;
+        if(all-sign)ans+=total*(all-sign)*count(-tail-$LOW)/2;
+    }
+    $SCALE
+    return (ans/size).val();
+}

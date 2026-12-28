@@ -1,0 +1,53 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<@MOD>;
+    auto [top,bottom,left,right]=array<int,4>{@MARGINS};
+    int n=x.@N,h=n+top+bottom,w=n+left+right;
+    const Mint factor=@FACTOR;
+    vector<int> mark(h,-1);
+    vector<bool> open_row(h),open_col(w);
+    fill_n(open_col.begin()+left,n,true);
+    int missing=0;
+    for(int i=0;i<n;++i){
+        if(x.@A[i]==@MISSING){
+            open_row[top+i]=true;
+            ++missing;
+        }else{
+            int c=x.@A[i]-@BASE;
+            mark[top+i]=left+(@COL);
+            open_col[mark[top+i]]=false;
+        }
+    }
+
+    // 通った未指定マスの重みを 1 と補正項に展開する。
+    // 同じ行や列で補正項を二回選ぶと、順列に補完できない。
+    struct State{Mint free,busy;};
+    vector down(w,vector<State>(missing+1));
+    vector<State> side(missing+1);
+    down[0][0].free=1;
+    for(int i=0;i<h;++i){
+        fill(side.begin(),side.end(),State{});
+        for(int j=0;j<w;++j){
+            Mint weight=mark[i]==j?factor:Mint(1);
+            bool open=open_row[i]&&open_col[j];
+            Mint add=0;
+            for(int k=0;k<=missing;++k){
+                auto a=down[j][k],b=side[k];
+                Mint free=a.free+b.free;
+                // 行を進めると列の使用状態だけが残り、列を進めるとその逆になる。
+                down[j][k]={(free+b.busy)*weight,a.busy*weight+add};
+                side[k]={(free+a.busy)*weight,b.busy*weight+add};
+                add=open?free*(factor-1):Mint(0);
+            }
+        }
+    }
+    // k か所を指定した後、残りの行と列の対応は自由に選べる。
+    Mint ans=0,fact=1;
+    for(int k=missing;k>=0;--k){
+        auto [a,b]=down.back()[k];
+        ans+=(a+b)*fact;
+        fact*=missing-k+1;
+    }
+    return ans.val();
+}

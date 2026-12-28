@@ -173,7 +173,15 @@ def lattice(value, lo, hi):
 
 
 def infer_subsequences(schema, oracle, seed, log):
+    if schema.domain.constraints and (runs := infer_run_words(schema, oracle, seed, log)):
+        return runs
+    if schema.kind == "modular" and schema.domain.structural:
+        from selected_sum import infer_moments
+
+        return infer_moments(schema, oracle, seed, log)
     shape = schema.integer_sequence(1)
+    if shape and not shape[2] and schema.kind in ("int", "int64"):
+        return infer_blocks(schema, oracle, seed, log, *shape[:2])
     if not shape or "modulus" not in schema.output:
         return []
     n, key, args = shape
@@ -375,6 +383,10 @@ class Lexicographic:
 def infer_ordered(s, oracle, seed, log):
     from identify import identify
 
+    if s.domain.constraints and not s.witness:
+        from affine_selection import word_selection
+
+        return word_selection(s, oracle, log)
     if s.witness or s.domain.constraints or len(s.fields) != 3:
         return []
     words = [k for k, v in s.fields.items() if v["type"] == "string"]
@@ -414,5 +426,316 @@ def infer_ordered(s, oracle, seed, log):
                 yield obj(t, i)
         for _ in range(18):
             yield obj("".join(rng.choices(alphabet, k=rng.randint(2, high))), rng.randint(0, top - first))
+
+    return identify(s, oracle, models, probes(), log)
+
+
+@dataclass(frozen=True)
+class Blocks:
+    field: str
+    low: int
+    sizes: tuple
+    rewards: tuple
+    conflicts: tuple
+
+    def describe(self):
+        return {"topology": "subsequence", "operator": "ordered block exclusions", **asdict(self)}
+
+    def evaluate(self, x):
+        # Use the original subsequence semantics, without a next-position table.
+        row = x[self.field]
+
+        @cache
+        def best(i, mask):
+            if i == len(row):
+                return 0
+            y = best(i + 1, mask)
+            a = row[i] - self.low
+            if mask & self.conflicts[a]:
+                return y
+            left = self.sizes[a]
+            for j in range(i, len(row)):
+                left -= row[j] == row[i]
+                if not left:
+                    y = max(y, self.rewards[a] + best(j + 1, mask | (1 << a)))
+                    break
+            return y
+
+        return best(0, 0)
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.field]["length"]]["max"]
+        d = len(self.sizes)
+        if n >= 2**29 or sum(self.rewards) >= 2 ** (31 if s.kind == "int" else 63):
+            return
+        states = 1 << d
+        cells = states * 3 + (n + 1) * d
+        yield Plan(
+            "earliest-blocks",
+            "O(D (N + 2^D))",
+            5 * n * d + (3 * d + 8) * states,
+            cells,
+            4 * cells + s.input_bytes() + 65536,
+        )
+
+    def cpp(self, plan):
+        from transducers import packed
+
+        return f"""
+        Answer solve(const Input& x){{
+            const auto& a=x.{self.field};
+            const int n=a.size();
+            constexpr int d={len(self.sizes)};
+            constexpr int need[]={{{packed(self.sizes)}}};
+            constexpr long long gain[]={{{packed(self.rewards)}}};
+            constexpr int forbid[]={{{packed(self.conflicts)}}};
+            vector<array<int,d>> jump(n+1);
+            jump[n].fill(n+1);
+            // 各位置から同じ値を必要な回数選んだときの、最も早い終了位置を求める。
+            for(int i=n-1;i>=0;--i){{
+                jump[i]=jump[i+1];
+                int v=a[i]-({self.low}LL),p=i+1;
+                for(int j=1;j<need[v] && p<=n;++j){{
+                    while(p<n && a[p]!=a[i])++p;
+                    ++p;
+                }}
+                jump[i][v]=p;
+            }}
+            // 使用済みの値が同じなら、終了位置が早いほど残りの選択肢が多い。
+            vector<int> finish(1<<d,n+1);
+            vector<long long> score(1<<d);
+            finish[0]=0;
+            long long ans=0;
+            for(int mask=0;mask<(1<<d);++mask){{
+                int i=finish[mask];
+                if(i>n)continue;
+                ans=max(ans,score[mask]);
+                for(int v=0;v<d;++v)if(!(mask&forbid[v])){{
+                    int t=mask|(1<<v);
+                    finish[t]=min(finish[t],jump[i][v]);
+                    score[t]=score[mask]+gain[v];
+                }}
+            }}
+            return ans;
+        }}"""
+
+
+def infer_blocks(s, oracle, seed, log, n, key):
+    from identify import identify
+
+    spec = s.fields[key]["element"]
+    a, b = s.small_bounds(key + "[$i]")
+    lo, hi = s.small_bounds(n)
+    if (
+        lo != 1
+        or not 6 <= hi <= 20
+        or a != spec["min"]
+        or b != spec["max"]
+        or not 2 <= b - a < 23
+        or max(abs(a), abs(b)) >= 2**61
+    ):
+        return []
+
+    def ask(row):
+        return oracle.ask({key: row, n: len(row)})
+
+    words = []
+    rewards = []
+    for v in range(a, b + 1):
+        for d in range(1, min(hi // 3, 4) + 1):
+            w = [v] * d
+            y = ask(w)
+            if y < 0:
+                return []
+            if not y:
+                continue
+            if ask(w + w) != y:
+                return []
+            words.append(w)
+            rewards.append(y)
+            break
+        else:
+            return []
+    # The full two-block reward identifies a directed compatibility edge.
+    # A conflicting pair can still yield the better of its individual blocks.
+    masks = [0] * len(words)
+    for i, u in enumerate(words):
+        for j, v in enumerate(words):
+            total = ask(u + v)
+            if total == max(rewards[i], rewards[j]):
+                masks[j] |= 1 << i
+            elif total != rewards[i] + rewards[j]:
+                return []
+    if all(m == (1 << len(words)) - 1 for m in masks):
+        return []
+    model = Blocks(key, a, tuple(map(len, words)), tuple(rewards), tuple(masks))
+    if not any(model.plans(s)):
+        return []
+    rng = Random(seed + 413)
+
+    def probes():
+        for i in range(25):
+            row = [v for word in rng.choices(words, k=3) for v in word]
+            if i % 2:
+                rng.shuffle(row)
+            if i % 3 == 0:
+                row = rng.choices(range(a, b + 1), k=hi)
+            yield {n: len(row), key: row}
+
+    return identify(s, oracle, [model], probes(), log)
+
+
+@dataclass(frozen=True)
+class RunWords:
+    field: str
+    lower: tuple
+    upper: tuple
+    order: str
+    mod: int
+
+    def describe(self):
+        return dict(topology="distinct subsequences", operator="last run", **asdict(self))
+
+    def evaluate(self, x):
+        from itertools import groupby
+
+        a = x[self.field]
+        words = {()}
+        for v in a:
+            words.update([w + (v,) for w in words])
+
+        def good(word):
+            last = None
+            for v, group in groupby(word):
+                if last is not None and (self.order == "<" and last >= v or self.order == ">" and last <= v):
+                    return False
+                r = len(list(group))
+                if (
+                    r < self.lower[0] + v * self.lower[1]
+                    or self.upper
+                    and r > self.upper[0] + v * self.upper[1]
+                ):
+                    return False
+                last = v
+            return bool(word)
+
+        return sum(map(good, words)) % self.mod
+
+    def bounded_evaluate(self, x):
+        if len(x[self.field]) <= 15:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.field]["length"]]["max"]
+        if n >= 1 << 28:
+            return
+        ordered = self.order != "!="
+        yield Plan(
+            "distinct-runs",
+            "O(N log N)" if ordered else "O(N)",
+            n * (20 + 3 * n.bit_length() * ordered),
+            7 * n,
+            s.input_bytes() + 96 * n + 65536,
+            "modint",
+            ("rightmost embedding for each final run size",),
+        )
+
+    def cpp(self, plan):
+        low = linear_cpp(self.lower, ("1", "v"))
+        high = linear_cpp(self.upper, ("1", "v")) if self.upper else "m"
+        ordered = self.order != "!="
+        prev = {"!=": "total-last[v]", "<": "tree.sum(1,v)", ">": "tree.sum(v+1,n+1)"}[self.order]
+        return f"""#include <atcoder/modint>
+        {"#include <atcoder/fenwicktree>" if ordered else ""}
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            const auto& a=x.{self.field};
+            int n=a.size();
+            {"atcoder::fenwick_tree<Mint> tree(n+1);" if ordered else ""}
+            vector<Mint> last(n+1);
+            vector<vector<Mint>> prefixes(n+1);
+            Mint total=0;
+            for(long long v:a){{
+                // v を末尾に付けられる列を、空列も含めて出現順に累積する。
+                auto& p=prefixes[v];
+                if(p.empty())p.push_back(0);
+                p.push_back(p.back()+1+({prev}));
+                // 末尾の v を右詰めで選ぶと、同じ列を一度だけ数えられる。
+                long long m=p.size()-1,lo={low},hi=min(m,{high});
+                Mint now=lo<=hi?p[m-lo+1]-p[m-hi]:Mint(0);
+                total+=now-last[v];
+                {"tree.add(v,now-last[v]);" if ordered else ""}
+                last[v]=now;
+            }}
+            return total.val();
+        }}"""
+
+
+def infer_run_words(s, oracle, seed, log):
+    from identify import identify
+
+    if s.kind != "modular" or len(s.lengths) != 1 or len(s.fields) != 2 or s.domain.cases or s.shifted:
+        return []
+    (n,) = s.lengths
+    (key,) = s.fields.keys() - {n}
+    f = s.fields[key]
+    if (
+        s.domain.constraints != [{"kind": "bound", "left": key + "[*]", "right": n}]
+        or f["type"] != "array"
+        or f["element"]["type"] not in ("int", "int64")
+        or f["element"]["min"] != 1
+        or s.fields[n]["min"] != 1
+    ):
+        return []
+    lo, h = s.small_bounds(n)
+    u, v = s.small_bounds(key + "[$i]")
+    if lo != 1 or u != 1 or not 6 <= h <= 13 or v < 5:
+        return []
+    d = min(h, v)
+
+    def obj(a):
+        return {n: len(a), key: list(a)}
+
+    # Pad a short run only if it would violate symbol <= length. The
+    # assumed neutrality of padding is checked again on mixed words.
+    pairs = []
+    for x in range(1, min(5, d - 1) + 1):
+        counts = [0]
+        for r in range(1, d + 1):
+            w = [x] * r
+            if r < x:
+                w += [d] * (d - r)
+            z = oracle.ask(obj(w))
+            if z - counts[-1] not in (0, 1):
+                return []
+            counts.append(z)
+        runs = [i for i in range(1, d + 1) if counts[i] != counts[i - 1]]
+        if runs:
+            if len(runs) != runs[-1] - runs[0] + 1:
+                return []
+            pairs.append((x, runs[0], runs[-1]))
+
+    def fit(i):
+        return fit_integer([((1, x), row[i]) for x, *row in pairs if not i or row[i] < d], unique=True)
+
+    if len(pairs) < 3 or not (low := fit(0)):
+        return []
+    high = fit(1) if any(r < d for _, _, r in pairs) else ()
+    if high is None:
+        return []
+    for a in (1, s.fields[n]["max"]):
+        z = low[0] + a * low[1]
+        if z < 1 or high and z > high[0] + a * high[1]:
+            return []
+    models = [RunWords(key, low, high, order, s.output["modulus"]) for order in ("!=", "<", ">")]
+    rng = Random(seed ^ 0xA148)
+
+    def probes():
+        for a, b in ((1, 2), (2, 1), (2, 3), (3, 2)):
+            w = [a] * (low[0] + a * low[1]) + [b] * (low[0] + b * low[1])
+            if max(a, b) <= len(w) <= d:
+                yield obj(w)
+        for i in range(32):
+            yield obj(rng.choices(range(1, 2 + i % (d - 1)), k=d))
 
     return identify(s, oracle, models, probes(), log)

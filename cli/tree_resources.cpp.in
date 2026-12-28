@@ -1,0 +1,50 @@
+Answer solve(const Input& x){
+    $TREE
+    const int cap=x.$X;
+    constexpr int d=$D;
+    constexpr bool allowed[d][d]={$TABLE};
+
+    // 最も大きい部分木を先に処理し、各色で共通の初期値を使う。
+    vector<int> size(n,1);
+    for(int i=n-1;i>0;--i){
+        int u=parent[i];
+        size[u]+=size[i];
+    }
+    for(auto& children:g)
+        if(!children.empty())iter_swap(children.begin(),max_element(children.begin(),children.end(),
+            [&](int u,int v){return size[u]<size[v];}));
+
+    using Row=vector<long long>;
+    using States=array<Row,d>;
+    Answer ans(n);
+    const Row zero(cap+1);
+    auto apply=[&](auto&& self,int v,const Row& initial,bool report)->States{
+        // rows[c][j] は、直近に選んだ祖先の色が c、容量が j のときの最大値。
+        States rows;
+        if(g[v].empty())rows.fill(initial);
+        else rows=self(self,g[v][0],initial,report);
+        for(int i=1;i<(int)g[v].size();++i){
+            int u=g[v][i];
+            if(report)self(self,u,zero,true);
+            for(int c=0;c<d;++c){
+                auto next=self(self,u,rows[c],false);
+                rows[c]=move(next[c]);
+            }
+        }
+        const auto& item=x.$ITEMS[v];
+        int color=item.$COLOR-$START, weight=item.$WEIGHT;
+        // v 自身を必ず選ぶ場合を記録し、祖先との組が許されるときだけ採用する。
+        if(report)ans[v]=rows[color][cap-weight]+item.$VALUE;
+        for(int j=cap;j>=weight;--j){
+            long long take=rows[color][j-weight]+item.$VALUE;
+            for(int c=0;c<d;++c){
+                if($PRUNE)rows[c][j]=initial[j];
+                if(allowed[c][color])rows[c][j]=max(rows[c][j],take);
+            }
+        }
+        if($PRUNE)for(auto& row:rows)copy_n(initial.begin(),weight,row.begin());
+        return rows;
+    };
+    apply(apply,0,zero,true);
+    return ans;
+}

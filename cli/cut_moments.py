@@ -5,7 +5,7 @@ from random import Random
 
 from history import matches_observations
 from indexed import Plan
-from linear_fit import solve_mod
+from linear_fit import ObservedSystem, select_probe, solve_mod
 from recurrence import sparse_laws
 
 
@@ -154,16 +154,43 @@ def infer_polynomial_cut(schema, oracle, seed, log):
         if not h or not any(h[1:]):
             return []
         h = h[: 1 + max(i for i, c in enumerate(h) if c)]
-        laws = []
-        for _ in range(3):
-            word = rng.choices(range(start, start + width + 2), k=4)
-            dp = [0]
-            for i in range(1, len(word) + 1):
-                target = ask(word[:i])
-                if i >= 2:
-                    laws.append(equation(h, word[:i], dp, target, p))
-                dp.append(target)
-        rule = next(sparse_laws(laws, p, oracle.budget, 3), None)
+        # The singleton table already contains the first prefix of every word.
+        # Ask only for extensions that add information, plus a consistency check.
+        words = [tuple(rng.choices(range(start, start + width + 2), k=4)) for _ in range(3)]
+        known = {(t,): row[-1] for t, row in zip(range(start, start + width + 2), rows, strict=True)}
+        system = ObservedSystem(3, p)
+        while not system.failure:
+            frontier = {}
+            for word in words:
+                dp = [0, known[word[:1]]]
+                for i in range(2, len(word) + 1):
+                    w = word[:i]
+                    if w not in known:
+                        frontier[w] = equation(h, w, dp, 0, p)
+                        break
+                    dp.append(known[w])
+            if not frontier:
+                break
+            w, _ = select_probe(sorted(frontier, key=len), lambda w, s=system, f=frontier: ((s, f[w][:-1]),))
+            row = frontier[w]
+            known[w] = ask(list(w))
+            complete = len(system.pivots) == system.width
+            system.add(row[:-1], (known[w] + row[-1]) % p, w)
+            if complete:
+                break
+        log(
+            "linear-probes",
+            family="cut-moments",
+            modulus=p,
+            parameter=k,
+            polynomial=h,
+            observed=len(known),
+            answers=list(known.items()),
+            systems=[system.evidence()],
+        )
+        if system.failure:
+            return []
+        rule = next(sparse_laws(list(system.pivots.values()), p, oracle.budget, 3), None)
         if not rule:
             return []
         coefficients = dict(rule)

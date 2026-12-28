@@ -5,11 +5,12 @@ from dataclasses import asdict, dataclass
 from graphlib import CycleError, TopologicalSorter
 
 from contract import require
+from contract import vertices as vertex_count
 from indexed import Plan
 
 
 def graph_ok(spec, obj, edges):
-    n, base = obj[spec["vertices"]], spec.get("base", 1)
+    n, base = vertex_count(spec, obj), spec.get("base", 1)
     if spec["type"] == "tree":
         if len(edges) != n - 1:
             return False
@@ -44,7 +45,7 @@ def graph_ok(spec, obj, edges):
 
 
 def make_edges(spec, obj, rng, trial):
-    n, base = obj[spec["vertices"]], spec.get("base", 1)
+    n, base = vertex_count(spec, obj), spec.get("base", 1)
     order = list(range(base, base + n))
     if trial > 1:
         rng.shuffle(order)
@@ -72,21 +73,47 @@ class GraphFold:
     base: int
     operation: str
     modulus: int = 0
+    source: int = 0
+    target: int = -1
 
     def describe(self):
-        return {"topology": "dag" if self.operation == "longest" else "tree", **asdict(self)}
+        return {"topology": "dag" if self.operation in ("longest", "paths") else "tree", **asdict(self)}
 
     def plans(self, schema):
         n = schema.fields[self.vertices]["max"]
-        if self.operation == "longest":
-            m = schema.fields[schema.fields[self.name]["edges"]]["max"]
-            yield Plan("topological", "O(N+M)", n + m, 3 * n + m, 48 * n + 8 * m, "int")
+        if self.operation in ("longest", "paths"):
+            key = schema.fields[self.name]["edges"]
+            m = schema.fields[key]["max"]
+            count = (schema.domain.cases or {}).get("max", 1)
+            size = schema.domain.total.get(self.vertices, n * count) + schema.domain.total.get(key, m * count)
+            paths = self.operation == "paths"
+            yield Plan(
+                "dag-paths" if paths else "topological",
+                "O(N+M)",
+                size * 5,
+                5 * n + 2 * m,
+                schema.input_bytes() + 96 * n + 16 * m + 65536,
+                "modint" if paths else "int",
+            )
         else:
             yield Plan("tree-convolution", "O(N^2)", 4 * n * n, 6 * n, 192 * n, "int64")
 
     def evaluate(self, obj):
         n = obj[self.vertices]
         edges = [(u - self.base, v - self.base) for u, v in obj[self.name]]
+        if self.operation == "paths":
+            row = [0] * n
+            row[self.source] = 1
+            total = row[self.target]
+            for _ in range(min(n - 1, len(edges))):
+                dest = [0] * n
+                for u, v in edges:
+                    dest[v] = (dest[v] + row[u]) % self.modulus
+                total += dest[self.target]
+                row = dest
+                if not any(row):
+                    break
+            return total % self.modulus
         if self.operation == "longest":
             # Bellman relaxation on the small DAG, independent of the generated schedule.
             lengths = [0] * n
@@ -111,25 +138,37 @@ class GraphFold:
                 u-={self.base}; v-={self.base};
                 children[u].push_back(v);
         """
-        if self.operation == "longest":
+        if self.operation in ("longest", "paths"):
+            include = init = ""
+            value = "int"
+            relax = "distance[u]=max(distance[u],distance[v]+1);"
+            result = "*max_element(distance.begin(),distance.end())"
+            if self.operation == "paths":
+                include = "#include <atcoder/modint>\n"
+                value = f"atcoder::static_modint<{self.modulus}>"
+                init = f"distance[{'0' if self.source == 0 else 'n-1'}]=1;"
+                relax = "distance[u]+=distance[v];"
+                result = f"distance[{'0' if self.target == 0 else 'n-1'}].val()"
             return (
-                head
-                + """
+                include
+                + head
+                + f"""
                 ++degree[v];
-            }
+            }}
             // すべての先行頂点からの更新を終えた頂点を処理する。
-            vector<int> distance(n);
+            vector<{value}> distance(n);
+            {init}
             queue<int> ready;
             for(int v=0;v<n;++v)if(degree[v]==0)ready.push(v);
-            while(!ready.empty()){
+            while(!ready.empty()){{
                 int v=ready.front(); ready.pop();
-                for(int u:children[v]){
-                    distance[u]=max(distance[u],distance[v]+1);
+                for(int u:children[v]){{
+                    {relax}
                     if(!--degree[u])ready.push(u);
-                }
-            }
-            return *max_element(distance.begin(),distance.end());
-        }
+                }}
+            }}
+            return {result};
+        }}
 """
             )
         return (
@@ -173,6 +212,11 @@ class GraphFold:
 
 def graph_models(schema):
     for key, spec in schema.fields.items():
+        if spec["type"] == "dag" and schema.kind == "modular" and schema.output["modulus"] < 2**31:
+            for a, b in ((0, -1), (-1, 0)):
+                yield GraphFold(
+                    key, spec["vertices"], spec.get("base", 1), "paths", schema.output["modulus"], a, b
+                )
         if spec["type"] == "dag" and schema.kind in ("int", "int64"):
             yield GraphFold(key, spec["vertices"], spec.get("base", 1), "longest")
         if (

@@ -1,0 +1,70 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x){
+    using Mint = atcoder::static_modint<$MOD>;
+    constexpr int q = $Q;
+    constexpr array<int,q> base = {$BASE};
+    long long n = x.$N;
+    Mint m = x.$M;
+
+    // floor(n/i) の異なる値だけを昇順に並べ、商から添字を引く。
+    int root = sqrtl(n);
+    while(1LL*(root+1)*(root+1)<=n) ++root;
+    while(1LL*root*root>n) --root;
+    int size = root + n/(root+1);
+    auto index = [&](long long t)->int { return t<=root ? t : size+1-n/t; };
+    vector<long long> bound(size+1);
+    vector<array<long long,q>> count(size+1);
+    for(int i=1;i<=size;++i){
+        long long t = bound[i] = i<=root ? i : n/(size+1-i);
+        for(int r=0;r<q;++r) count[i][r]=(t+(q-r)%q)/q;
+        --count[i][1];
+    }
+
+    // 最小の素因数ごとに合成数を除き、剰余別の素数の個数を得る。
+    vector<int> primes;
+    for(int p=2;p<=root;++p){
+        if(count[p][p%q]==count[p-1][p%q]) continue;
+        primes.push_back(p);
+        for(int i=size;bound[i]>=1LL*p*p;--i){
+            int j=index(bound[i]/p);
+            for(int r=0;r<q;++r)
+                count[i][r*p%q]-=count[j][r]-count[p-1][r];
+        }
+    }
+
+    // 素因数の指数を m 個の位置へ分ける。等比和が零になる指数も記録する。
+    int depth = bit_width((unsigned long long)n);
+    vector<Mint> ways(depth+1,1);
+    vector<array<Mint,q>> allowed(depth+1);
+    for(int e=1;e<=depth;++e) ways[e]=ways[e-1]*(m+e-1)/e;
+    for(int r=0;r<q;++r){
+        int sum=1;
+        for(int e=1;e<=depth;++e){
+            sum=(sum*base[r]+1)%q;
+            if(sum) allowed[e][r]=ways[e];
+        }
+    }
+    vector<Mint> total(size+1),keep(size+1);
+    for(int i=1;i<=size;++i){
+        for(int r=0;r<q;++r){
+            total[i]+=m*count[i][r];
+            keep[i]+=allowed[1][r]*count[i][r];
+        }
+    }
+
+    // 大きい素数から順に、p の冪と、素因数がすべて p より大きい積を組み合わせる。
+    reverse(primes.begin(),primes.end());
+    for(int p:primes){
+        int r=p%q;
+        for(int i=size;bound[i]>=1LL*p*p;--i){
+            long long u=bound[i]/p;
+            for(int e=1;u>=p;++e,u/=p){
+                int j=index(u);
+                total[i]+=ways[e]*(total[j]-total[p])+ways[e+1];
+                keep[i]+=allowed[e][r]*(keep[j]-keep[p])+allowed[e+1][r];
+            }
+        }
+    }
+    return ($ANSWER).val();
+}

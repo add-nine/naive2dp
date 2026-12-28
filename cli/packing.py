@@ -197,3 +197,203 @@ class Packing:
             long long capacity=x.{self.capacity};
             {text}
         }}"""
+
+
+@dataclass(frozen=True)
+class Reusable:
+    length: str
+    capacity: str
+    gate: Column
+    auxiliary: Column
+    base: tuple
+    cost: tuple
+    reward: tuple
+
+    def describe(self):
+        return {"topology": "packing", "operator": "gated-reuse", **asdict(self)}
+
+    def evaluate(self, x):
+        cap = x[self.capacity]
+        moves = []
+        for i in range(x[self.length]):
+            row = (self.gate.value(x, i), self.auxiliary.value(x, i))
+            moves.append((row[0], linear(self.cost, row), linear(self.reward, row)))
+        dp = [0]
+        for t in range(1, cap + 1):
+            dp.append(max((dp[t - c] + v for a, c, v in moves if a <= t), default=0))
+        return linear(self.base, [cap]) + dp[cap]
+
+    def bounded_evaluate(self, x):
+        return self.evaluate(x) if x[self.capacity] * x[self.length] <= 1000000 else None
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+        u = self.gate.maximum
+        cells = 2 * u * u + 4 * u + 8
+        yield Plan(
+            "gated-reuse",
+            "O(N + U³)",
+            n + u**3 + 3 * u * u,
+            cells,
+            s.input_bytes() + 8 * cells + 65536,
+            "int64",
+            ("positive cost within gate", "density exchange above U+U²"),
+        )
+
+    def cpp(self, plan):
+        cols = ["1", self.gate.cpp(), self.auxiliary.cpp()]
+        cost = linear_cpp(self.cost, cols)
+        reward = linear_cpp(self.reward, cols)
+        base = linear_cpp(self.base, ["1", "cap"])
+        return f"""
+        Answer solve(const Input& x){{
+            constexpr int upper={self.gate.maximum};
+            long long cap=x.{self.capacity};
+            vector gate(upper+1,vector<long long>(upper+1));
+            long long best=0;
+            int step=1;
+            for(int i=0;i<x.{self.length};++i){{
+                int a={self.gate.cpp()},c={cost};
+                long long v={reward};
+                gate[a][c]=max(gate[a][c],v);
+                if(best*c<v*step)step=c,best=v;
+            }}
+            // 最初の step 回の操作には、消費量の和が step の倍数の連続部分がある。
+            // 残量に余裕がある間は、その部分を効率最大の操作に置き換えて先に行える。
+            int bound=upper+step*upper;
+            long long repeat=cap<bound?0:(cap-bound)/step+1;
+            int limit=cap-repeat*step;
+            vector<long long> dp(limit+1),gain(upper+1);
+            for(int t=1;t<=limit;++t){{
+                // 開始条件を満たした操作だけを消費量ごとにまとめる。
+                if(t<=upper)for(int c=1;c<=t;++c)gain[c]=max(gain[c],gate[t][c]);
+                dp[t]=dp[t-1];
+                for(int c=1;c<=min(upper,t);++c)dp[t]=max(dp[t],dp[t-c]+gain[c]);
+            }}
+            return {base}+repeat*best+dp[limit];
+        }}"""
+
+
+@dataclass(frozen=True)
+class BalancedActions:
+    length: str
+    threshold: str
+    cost: Column
+    reward: Column
+    direction: int
+    boundary: int
+    gains: tuple
+    offset: int
+
+    def describe(self):
+        return {"topology": "packing", "operator": "minimum repetitions with a signed budget", **asdict(self)}
+
+    def evaluate(self, x):
+        target = x[self.threshold] + self.offset
+        moves = [
+            (
+                self.direction * self.cost.value(x, i) - self.boundary,
+                linear(self.gains, [self.reward.value(x, i)]),
+            )
+            for i in range(x[self.length])
+        ]
+        if not any(c <= 0 for c, _ in moves):
+            return -1
+        dp = {0: 0}
+        for step in range(1, target + 1):
+            nxt = {}
+            for c, d in moves:
+                for used, value in dp.items():
+                    if used + c <= 0:
+                        if value + d >= target:
+                            return step
+                        nxt[used + c] = max(nxt.get(used + c, 0), value + d)
+            dp = nxt
+        return -1
+
+    def bounded_evaluate(self, x):
+        if x[self.threshold] <= 40 and x[self.length] <= 10:
+            return self.evaluate(x)
+
+    def width(self):
+        return max(abs(self.direction * v - self.boundary) for v in (self.cost.minimum, self.cost.maximum))
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+        a = s.fields[self.threshold]
+        limit = a["max"] + self.offset
+        b = self.width()
+        if (
+            a["min"] + self.offset < 1
+            or limit >= 1 << 62
+            or (s.kind == "int" and limit >= 1 << 31)
+            or b > 1024
+            or abs(self.boundary) > 1 << 40
+            or min(linear(self.gains, [v]) for v in (self.reward.minimum, self.reward.maximum)) <= 0
+            or abs(self.gains[0])
+            + abs(self.gains[1]) * max(abs(self.reward.minimum), abs(self.reward.maximum))
+            >= 1 << 62
+        ):
+            return
+        bits = limit.bit_length()
+        cells = (4 * b + 1) * (bits + 3)
+        work = n * 6 + bits * ((4 * b + 1) ** 2 + 2 * (2 * b + 1) ** 2)
+        yield Plan(
+            "balanced-powers",
+            "O(N + B² log H)",
+            work,
+            cells,
+            s.input_bytes() + cells * 8 + 65536,
+            assumptions=(
+                "actions may be repeated and reordered",
+                "the total cost must be nonpositive and every reward positive",
+            ),
+        )
+
+    def cpp(self, plan):
+        return f"""
+        Answer solve(const Input& x){{
+            constexpr int b={self.width()},w=2*b;
+            long long goal=x.{self.threshold}+({self.offset}LL);
+            vector<long long> gain(2*w+1,-1);
+            for(int i=0;i<x.{self.length};++i){{
+                int c={self.direction}LL*{self.cost.cpp()}-({self.boundary}LL);
+                long long v={self.gains[0]}LL+({self.gains[1]}LL)*{self.reward.cpp()};
+                gain[w+c]=max(gain[w+c],min(goal,v));
+            }}
+            // 余った資源を捨ててもよいので、最後の収支を 0 にそろえる。
+            for(int c=-b;c<0;++c)gain[w+c+1]=max(gain[w+c+1],gain[w+c]);
+            if(gain[w]<0)return -1;
+            // 正負を交互に補えば途中の収支は ±b 以内。任意の連続部分は ±2b に収まる。
+            vector<vector<long long>> power;
+            power.push_back(move(gain));
+            while(power.back()[w]<goal){{
+                const auto& a=power.back();
+                vector<long long> next(2*w+1,-1);
+                for(int i=-w;i<=w;++i)if(a[w+i]>=0){{
+                    for(int j=max(i,-w-i);j<=min(w,w-i);++j)if(a[w+j]>=0){{
+                        auto& best=next[w+i+j];
+                        best=max(best,min(goal,a[w+i]+a[w+j]));
+                    }}
+                }}
+                power.push_back(move(next));
+            }}
+            // 大きい桁から、まだ目標に届かない回数を伸ばす。
+            vector<long long> dp(2*b+1,-1);
+            dp[b]=0;
+            long long steps=0;
+            for(int k=int(power.size())-2;k>=0;--k){{
+                vector<long long> next(2*b+1,-1);
+                for(int i=-b;i<=b;++i)if(dp[b+i]>=0){{
+                    for(int j=-b;j<=b;++j){{
+                        long long v=power[k][w+j-i];
+                        if(v>=0)next[b+j]=max(next[b+j],min(goal,dp[b+i]+v));
+                    }}
+                }}
+                if(next[b]<goal){{
+                    steps+=1LL<<k;
+                    dp.swap(next);
+                }}
+            }}
+            return steps+1;
+        }}"""

@@ -1,0 +1,88 @@
+#include <atcoder/string>
+Answer solve(const Input& x){
+    // 区切りを最小の文字にし、元の文字列の末尾までの長さを別に持つ。
+    vector<int> text,remain,owner,start;
+    long long total=0;
+    for(int i=0;i<(int)x.$words.size();++i){
+        const auto& s=x.$words[i];
+        int n=s.size();
+        for(int j=0;j<=n;++j){
+            text.push_back(j==n?0:(unsigned char)s[j]+1);
+            remain.push_back(n-j);
+            owner.push_back(i);
+            start.push_back(j);
+            total+=n-j;
+        }
+    }
+    auto sa=atcoder::suffix_array(text,256);
+    auto lcp=atcoder::lcp_array(text,sa);
+    int skip=x.$words.size(),m=sa.size()-skip;
+    // 共通接頭辞の長さが変わるところだけに節点を作る。
+    struct Node{int depth,l,r;vector<int> child;};
+    vector<Node> tree{{0,0,m,{}}};
+    vector<int> path={0};
+    for(int i=0;i<m;++i){
+        int j=i+skip;
+        int shared=i?min({lcp[j-1],remain[sa[j]],remain[sa[j-1]]}):0;
+        while(tree[path.back()].depth>shared){
+            tree[path.back()].r=i;
+            path.pop_back();
+        }
+        int v=path.back();
+        if(tree[v].depth<shared){
+            int prev=tree[v].child.back(),u=tree.size();
+            tree[v].child.back()=u;
+            tree.push_back({shared,tree[prev].l,m,{prev}});
+            path.push_back(u);v=u;
+        }
+        tree[v].child.push_back(tree.size());
+        tree.push_back({remain[sa[j]],i,i+1,{}});
+    }
+    // 同じ文字列の出現位置を選ぶため、接尾辞配列を上位ビットから安定に分割する。
+    int bits=bit_width((unsigned)text.size());
+    vector<vector<int>> zero(bits,vector<int>(m+1));
+    vector<int> order(sa.begin()+skip,sa.end());
+    for(int b=bits-1;b>=0;--b){
+        auto lower=[&](int p){return !(p>>b&1);};
+        for(int i=0;i<m;++i)zero[b][i+1]=zero[b][i]+lower(order[i]);
+        stable_partition(order.begin(),order.end(),lower);
+    }
+    auto kth=[&](int l,int r,int k){
+        int z=0;
+        for(int b=bits-1;b>=0;--b){
+            const auto& rank=zero[b];
+            int size=rank[r]-rank[l];
+            if(k<size)l=rank[l],r=rank[r];
+            else{
+                z|=1<<b;k-=size;
+                l=rank[m]+l-rank[l];r=rank[m]+r-rank[r];
+            }
+        }
+        return z;
+    };
+    vector<pair<long long,int>> asks;
+    for(int i=0;i<(int)x.$ranks.size();++i)asks.emplace_back($direction>0?x.$ranks[i]-1:total-x.$ranks[i],i);
+    sort(asks.begin(),asks.end());
+    Answer ans(asks.size());
+    int j=0;
+    long long offset=0;
+    // 一辺につき、伸びた長さと葉の個数の積だけ順位が進む。
+    vector<pair<int,int>> stack{{0,0}};
+    while(!stack.empty()){
+        auto [id,prev]=stack.back();stack.pop_back();
+        const auto& v=tree[id];
+        int width=v.r-v.l;
+        long long end=offset+1LL*(v.depth-prev)*width;
+        while(j<(int)asks.size()&&asks[j].first<end){
+            auto [pos,i]=asks[j++];
+            long long shift=pos-offset;
+            int len=prev+shift/width+1;
+            if constexpr($direction<0)shift=width-1-shift%width;
+            int p=kth(v.l,v.r,$pick);
+            ans[i]={owner[p]+$base,start[p]+$base,start[p]+$base+len-1+$end_offset};
+        }
+        offset=end;
+        for(auto it=v.child.rbegin();it!=v.child.rend();++it)stack.emplace_back(*it,v.depth);
+    }
+    return ans;
+}

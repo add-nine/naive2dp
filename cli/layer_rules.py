@@ -8,6 +8,73 @@ from layer_ir import bounds, contains, field_ref, has_child
 from recursive_ir import cpp, literal, number
 
 
+def index_join(s, f, body, scan):
+    """Index equality conjuncts on record fields without commuting other effects."""
+    from math import prod
+
+    _, names, col, block = scan
+    spec = field_ref(s, f, col)
+    fields = spec["element"]["fields"]
+    keys = {k for _, k in f.params}
+    check(len(set(names)) == len(names) == len(fields) and not keys.intersection(names))
+    check(not spec.get("power_of_two") and all(v["type"] in ("int", "int64") for v in fields.values()))
+    check(len(block) == 1 and block[0][0] == "if")
+
+    def terms(x):
+        if isinstance(x, tuple) and x[0] == "&&":
+            yield from terms(x[1])
+            yield from terms(x[2])
+        else:
+            yield x
+
+    tests = list(terms(block[0][1]))
+    indices = []
+    # Only a leading equality may bypass evaluation of later conditions.
+    for term in tests:
+        if not isinstance(term, tuple) or term[0] != "==":
+            break
+        a, b = term[1:]
+        if a in keys:
+            a, b = b, a
+        if a not in names or b not in keys:
+            break
+        name = tuple(fields)[names.index(a)]
+        lo, hi = bounds(fields[name])
+        check(-(2**30) <= lo <= hi < 2**30 and b not in {k for k, *_ in indices})
+        indices.append((b, name, lo, hi))
+    check(len(indices) >= 2)
+    size = prod(hi - lo + 1 for _, _, lo, hi in indices)
+    n = s.fields[spec["length"]]["max"] + spec.get("offset", 0)
+    check(0 < n < 2**30 and 0 < size < 2**30)
+
+    def number(values):
+        code = "0"
+        for (_, _, lo, hi), v in zip(indices, values, strict=True):
+            code = f"(({code})*{hi - lo + 1}+({v}-({lo})))"
+        return code
+
+    code = number(f"n2_e.{name}" for _, name, _, _ in indices)
+    args = ", ".join("long long " + key for key, *_ in indices)
+    inside = " && ".join(f"({lo}<={k} && {k}<={hi})" for k, _, lo, hi in indices)
+    which = tuple(k for k, *_ in indices)
+    pre = f"""
+        // 複数の値が一致する入力をまとめ、元の順番でたどれるようにする。
+        vector<int> n2_first({size},-1),n2_link({col}.size());
+        for(int n2_i=int({col}.size())-1;n2_i>=0;--n2_i){{
+            const auto& n2_e={col}[n2_i];
+            int n2_id={code};
+            n2_link[n2_i]=n2_first[n2_id];
+            n2_first[n2_id]=n2_i;
+        }}
+        auto n2_find=[&]({args}){{return {inside}?n2_first[{number(which)}]:-1;}};
+    """
+    inner = block[0][2]
+    for test in reversed(tests[len(indices) :]):
+        inner = (("if", test, inner),)
+    result = ("join", names, col, which, inner)
+    return tuple(result if stmt == scan else stmt for stmt in body), pre, "equality index", 4 * (size + n), n
+
+
 def index_scan(s, f, body):
     scans = [t for t in body if t[0] == "scan"]
     if not scans:
@@ -17,6 +84,8 @@ def index_scan(s, f, body):
     _, names, col, block = scan
     field = field_ref(s, f, col)
     elem = field.get("element", {})
+    if elem.get("type") == "record" and len(names) > 2:
+        return index_join(s, f, body, scan)
     check(elem.get("type") == "record" and len(names) == len(elem["fields"]) == 2)
     check(len(set(names)) == 2 and not set(names) & {k for _, k in f.params})
     x, y = names
@@ -421,3 +490,146 @@ def extrema_plan(s, f, body, initial, finish):
     {finish}
     """
     return RangePlan(f, pos, steps, steps, 0, code, "range-extremum", (cut,))
+
+
+@dataclass(frozen=True)
+class ReflectedCounter:
+    axes: tuple
+    wall: bool
+    limits: tuple
+    mod: int
+
+    def plan(self, s):
+        (h, *_), (w, *_) = self.axes
+        m, n = (s.fields[t]["max"] for t in (h, w))
+        rows = s.domain.total.get(h, m * (s.domain.cases["max"] if s.domain.cases else 1))
+        return Plan(
+            "reflected-counter",
+            "O(H W)",
+            (rows + 1) * (n + 1) * 12,
+            2 * n + 3,
+            s.input_bytes() + 24 * n + 65536,
+            "modint",
+            (
+                "increments depend on one cursor",
+                "each decreasing step clamps to zero",
+                "path endpoint fixed by cursor guards",
+            ),
+        )
+
+    def describe(self):
+        return {
+            "topology": "interleaving",
+            "operator": "minimum of partial sums",
+            "increments": self.axes,
+            "diagonal": self.wall,
+            "terminal": self.limits,
+        }
+
+    def cpp(self):
+        (n, a, sa), (m, b, sb) = self.axes
+        lower, upper = self.limits
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            int h=x.{n},w=x.{m};
+            vector<long long> col(w+1);
+            for(int j=0;j<w;++j)col[j+1]=col[j]+{sb}LL*x.{b}[j];
+            long long end=col[w]+{sa}LL*accumulate(x.{a}.begin(),x.{a}.end(),0LL);
+            // 残量は現在の累積和から、それまでの最小値を引いたもの。
+            // 最後に limit 以下にするには、全ての位置で累積和が end-limit 以上ならよい。
+            auto count_paths=[&](long long limit){{
+                if(limit<0)return Mint(0);
+                vector<Mint> dp(w+1);
+                dp[0]=1;
+                long long row=0;
+                for(int i=0;i<=h;++i){{
+                    if(i)row+={sa}LL*x.{a}[i-1];
+                    for(int j=0;j<={"i" if self.wall else "w"};++j){{
+                        if(row+col[j]<end-limit)dp[j]=0;
+                        else if(j)dp[j]+=dp[j-1];
+                    }}
+                }}
+                return dp[w];
+            }};
+            long long lo={lower},hi={upper};
+            if(lo>hi)return 0;
+            return (count_paths(hi)-count_paths(lo-1)).val();
+        }}"""
+
+
+def reflected_counter(s, f, initial, finish, body):
+    """Eliminate one path-dependent register by the running-minimum identity."""
+    check(initial == ("0", "0", "0") and finish == "return n2_answer;" and len(body) == 5)
+    i, j, v = (p[1] for p in f.params)
+    test, init, first, second, out = body
+    mod = s.output["modulus"]
+    check(test[0] == "if" and len(test[2]) == 1 and test[2][0][0] == "return")
+    check(init[0] == "let" and init[1] in ("long long", "int") and init[3] == "0")
+    check(init[1] == "long long" or mod < 1 << 30)
+    acc = init[2]
+    check(out == ("return", ("%", acc, str(mod))))
+
+    def axis(stmt, key, index):
+        tag, guard, block = stmt
+        check(tag == "if" and len(block) == 1 and block[0][:3] == ("write", "+=", acc))
+        call = block[0][3]
+        target = [i, j]
+        target[index] = ("+", key, "1")
+        check(call[:3] == ("child", *target) and len(call) == 4)
+        value = call[3]
+        clipped = value[0] == "max" and "0" in value[1:]
+        if clipped:
+            value = value[2] if value[1] == "0" else value[1]
+        op, old, data = value
+        check(op in ("+", "-") and old == v and data[0] == "at" and data[2] == key)
+        col = field_ref(s, f, data[1])
+        check(
+            col["type"] == "array"
+            and not col.get("offset")
+            and not col.get("scale")
+            and not col.get("power_of_two")
+        )
+        lo, hi = bounds(col["element"])
+        check(clipped or (lo >= 0 if op == "+" else hi <= 0))
+        n = col["length"]
+        m = s.fields[n]["max"]
+        check(m < 1 << 29)
+        return (n, data[1].split(".")[1], 1 if op == "+" else -1), guard, m * max(abs(lo), abs(hi))
+
+    a, g, u = axis(first, i, 0)
+    b, h, w = axis(second, j, 1)
+    check(u + w < (1 << (30 if f.params[2][0] == "int" else 58)))
+    x, y = f.input + "." + a[0], f.input + "." + b[0]
+    wall = h == ("<", j, i)
+    check(g == ("<", i, x))
+    if wall:
+        check(x == y and test[1] == ("==", j, y))
+    else:
+        check(h == ("<", j, y) and test[1] == ("&&", ("==", i, x), ("==", j, y)))
+
+    def endpoint(t):
+        if literal(t):
+            value = number(t)
+            check(abs(value) < 1 << 60)
+            return f"{value}LL"
+        lo, hi = bounds(field_ref(s, f, t))
+        check(max(abs(lo), abs(hi)) < 1 << 60)
+        return "1LL*x." + t.split(".")[1]
+
+    result = test[2][0][1]
+    lower = upper = None
+    for op, left, right in result[1:] if result[0] == "&&" else (result,):
+        if op in (">", ">="):
+            left, right = right, left
+            op = "<" if op == ">" else "<="
+        check(op in ("<", "<=", "==") and (left == v) != (right == v))
+        value = endpoint(right if left == v else left)
+        if left == v or op == "==":
+            check(upper is None)
+            upper = value + ("-1" if op == "<" else "")
+        if right == v or op == "==":
+            check(lower is None)
+            lower = value + ("+1" if op == "<" else "")
+    return ReflectedCounter((a, b), wall, (lower or "0", upper or str(u + w) + "LL"), mod)

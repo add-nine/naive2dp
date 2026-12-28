@@ -27,6 +27,10 @@ def partition(outputs, refine):
         classes = nxt
 
 
+def packed(nums):
+    return ",\n        ".join(", ".join(map(str, nums[i : i + 20])) for i in range(0, len(nums), 20))
+
+
 def table_cpp(rows):
     return ",\n        ".join("{" + ", ".join(map(str, row)) + "}" for row in rows)
 

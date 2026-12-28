@@ -1,6 +1,7 @@
 """A finite choice, followed by predicates and a reduction over its assignments."""
 
 from dataclasses import dataclass
+from math import gcd
 
 from continuations import Unsupported, check
 
@@ -146,6 +147,8 @@ def value(e, x, env):
         return (1 if u >= 0 else -1) * (abs(u) % v)
     if t == "/":
         return (1 if u >= 0 else -1) * (abs(u) // v)
+    if t == "gcd":
+        return gcd(u, v)
     if t == "min":
         return min(u, v)
     if t == "max":
@@ -200,7 +203,7 @@ def cpp(e):
         return "(!" + cpp(a) + ")"
     if t == "?":
         return f"({cpp(a)} ? {cpp(rest[0])} : {cpp(rest[1])})"
-    if t in ("min", "max"):
+    if t in ("min", "max", "gcd"):
         return f"{t}<long long>({cpp(a)},{cpp(rest[0])})"
     return f"({cpp(a)} {t} {cpp(rest[0])})"
 
@@ -267,6 +270,9 @@ def bounds(e, schema, n, variables=None):
     elif t == "*":
         products = (u * p, u * q, v * p, v * q)
         r = min(products), max(products)
+    elif t == "gcd":
+        check(min(u, p) > -(2**63))
+        r = 0, max(abs(u), abs(v), abs(p), abs(q))
     elif t == "min":
         r = min(u, p), min(v, q)
     elif t == "max":
@@ -294,6 +300,25 @@ class Decision:
 
 
 @dataclass(frozen=True)
+class Pattern:
+    field: str
+    many: bool
+    required: bool
+    subsequence: bool = False
+
+    def entries(self, x):
+        return x[self.field] if self.many else (x[self.field],)
+
+    def accepts(self, word, history):
+        if self.subsequence:
+            it = iter(history)
+            found = all(c in it for c in word)
+        else:
+            found = word in history
+        return self.required == found
+
+
+@dataclass(frozen=True)
 class ChoiceIR:
     decision: Decision
     reduction: str
@@ -304,7 +329,7 @@ class ChoiceIR:
     conflicts: tuple = ()
     # (input record array, deadline, item predicate, predicate on count)
     prefixes: tuple = ()
-    forbidden: tuple = ()
+    patterns: tuple = ()
     # Each row constrains two first-occurrence indices. Absent items have index N.
     orderings: tuple = ()
 
@@ -317,7 +342,7 @@ class ChoiceIR:
     def apply(self, x, history):
         """Literal semantics for a complete path, independent of any DP representation."""
         d = self.decision
-        if d.domain == "word" and any(pattern in history for k in self.forbidden for pattern in x[k]):
+        if d.domain == "word" and not all(p.accepts(w, history) for p in self.patterns for w in p.entries(x)):
             return None
         if d.domain == "permutation":
             if len(set(history)) != len(history):

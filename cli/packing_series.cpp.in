@@ -1,0 +1,86 @@
+Answer solve(const Input& x){
+    int n=x.@N;
+    vector<long long> gain(n+1);
+    int period=1;
+    for(int j=1;j<=n;j++){
+        gain[j]=@GAIN;
+        if(gain[j]*period>gain[period]*j)period=j;
+    }
+    // 同じ余りの部分和の間を、効率が最大の品物に置き換えられる。
+    int limit=min<long long>(1LL*n*(period-1),ranges::max(x.@QUERIES));
+    constexpr int kinds=@D;
+    const int direct=min(limit,n*kinds);
+    constexpr long long low=-(1LL<<62);
+    vector<long long> dp(limit+1,low);
+    dp[0]=0;
+
+    // 同点なら軽い品物の個数を優先する。選んだ種類の部分集合和は全て異なる。
+    struct Bag{
+        int used=0;
+        int id[kinds]{},freq[kinds]{};
+        void add(int j){
+            int k=0;
+            while(k<used&&id[k]<j)k++;
+            if(k==used||id[k]!=j){
+                for(int i=used++;i>k;i--){
+                    id[i]=id[i-1];
+                    freq[i]=freq[i-1];
+                }
+                id[k]=j;
+                freq[k]=0;
+            }
+            freq[k]++;
+        }
+    };
+    vector<Bag> last(n+1);
+    auto bag=[&](int t)->Bag&{return last[t%(n+1)];};
+    auto prefer=[&](int t,int j,int k){
+        const auto& a=bag(t-j);
+        const auto& b=bag(t-k);
+        for(int i=0;i<min(a.used,b.used);i++){
+            if(a.id[i]!=b.id[i])return a.id[i]<b.id[i];
+            int u=a.freq[i]+(a.id[i]==j);
+            int v=b.freq[i]+(b.id[i]==k);
+            if(u!=v)return u>v;
+        }
+        return false;
+    };
+    vector<int> take(n+1);
+    for(int t=1;t<=limit;t++){
+        int& pick=take[t%(n+1)];
+        if(t<=direct){
+            long long best=low;
+            for(int j=1;j<=min(t,n);j++){
+                long long cand=dp[t-j]+gain[j];
+                if(best<cand)best=cand,pick=j;
+            }
+            dp[t]=best;
+        }
+        if(limit==direct||t==limit){
+            pick=0;
+            continue;
+        }
+        auto& cur=bag(t);
+        cur=bag(t-pick);
+        cur.add(pick);
+        pick=0;
+        // 大きい容量の最適解には必ず重複がある。一個取り除いても残る種類だけを足す。
+        for(int i=0;i<cur.used;i++){
+            int j=cur.id[i],u=t+j;
+            if(u<=direct||u>limit)continue;
+            int& prev=take[u%(n+1)];
+            long long cand=dp[t]+gain[j];
+            if(cand>dp[u]||(cand==dp[u]&&prefer(u,j,prev))){
+                dp[u]=cand;
+                prev=j;
+            }
+        }
+    }
+    Answer ans;
+    for(long long w:x.@QUERIES){
+        long long copies=w<=limit?0:(w-limit+period-1)/period;
+        long long value=dp[w-copies*period]+gain[period]*copies;
+        ans.push_back(@ANSWER);
+    }
+    return ans;
+}

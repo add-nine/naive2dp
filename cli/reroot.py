@@ -33,12 +33,13 @@ class Tree:
             g[b - self.base].append(a - self.base)
         return g
 
-    def generate(self, rule, read, answer="long long ans = 0;"):
+    def generate(self, rule, read, answer="long long ans = 0;", *, result="ans"):
         text = Path(__file__).with_suffix(".cpp.in").read_text()
         return (
             text.replace("@RULE", rule)
             .replace("@READ", read)
             .replace("@ANSWER", answer)
+            .replace("@RESULT", result)
             .replace("@N", self.n)
             .replace("@EDGES", self.edges)
             .replace("@BASE", str(self.base))
@@ -401,7 +402,14 @@ def probe_contexts(schema, oracle):
 
 def infer_reroot(schema, oracle, log):
     if "modulus" in schema.output and len(schema.fields) == 2 and len(schema.graphs) == 1:
-        return infer_shuffles(schema, oracle, log)
+        from rank_subtrees import infer_ranks
+        from tree_algebra import infer_algebra
+
+        return (
+            infer_shuffles(schema, oracle, log)
+            or infer_ranks(schema, oracle, log)
+            or infer_algebra(schema, oracle, log)
+        )
     if spec := layout(schema):
         tree, lo, hi = spec
         rng = Random(2921)
@@ -411,6 +419,13 @@ def infer_reroot(schema, oracle, log):
         for _ in range(18):
             n = rng.randint(max(4, lo), hi)
             oracle.ask(tree.make([(rng.randrange(i), i) for i in range(1, n)]))
+        from branch_series import branch_cover, branch_series
+
+        if models := branch_cover(tree, lo, hi, schema, oracle, log):
+            return models
+
+        if models := branch_series(tree, lo, hi, schema, oracle, log):
+            return models
         for learner in (learn_branches, learn_spines):
             for model in learner(tree, schema, oracle):
                 if matches_observations(schema, model, oracle):

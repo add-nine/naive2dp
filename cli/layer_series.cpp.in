@@ -1,0 +1,76 @@
+Answer solve(const Input& x){
+    const int n=x.$N, mod=$P;
+    using Poly=vector<int>;
+    using Wide=vector<__uint128_t>;
+    Answer ans((n-1)*(n-2)/2+1);
+    vector<int> limit(n+2);
+    // 最後の偶数層・奇数層の頂点数が条件を満たす範囲だけを残す。
+    for(int a=1;a<n;++a){
+        int b=n-a;
+        limit[a+1]=limit[a]+($CONDITION);
+    }
+    limit[n+1]=limit[n];
+    auto useful=[&](int a,int b){
+        return a+b<=n && limit[n-b+1]>limit[a];
+    };
+    // 余分な辺の本数を次数とする。各新頂点の親辺を 1 本ずつ除いて数える。
+    vector choose(n*(n-1)/2+1,Poly{1});
+    for(int i=1;i<(int)choose.size();++i){
+        choose[i].resize(i+1);
+        choose[i][i]=1;
+        for(int j=1;j<i;++j)choose[i][j]=(choose[i-1][j-1]+0LL+choose[i-1][j])%mod;
+    }
+    vector kernel(n+1,vector<Poly>(n+1));
+    for(int p=1;p<n;++p){
+        Poly ways{1};
+        for(int q=1;p+q<=n;++q){
+            Poly next(ways.size()+($SINGLE ? 0 : p-1));
+            for(int i=0;i<(int)ways.size();++i)
+                for(int j=1;j<=($SINGLE ? 1 : p);++j)
+                    next[i+j-1]=(next[i+j-1]+1LL*ways[i]*choose[p][j])%mod;
+            ways=move(next);
+            const Poly& inside=choose[$INSIDE ? q*(q-1)/2 : 0];
+            Poly& k=kernel[p][q];
+            k.resize(ways.size()+inside.size()-1);
+            for(int i=0;i<(int)ways.size();++i)
+                for(int j=0;j<(int)inside.size();++j)
+                    k[i+j]=(k[i+j]+1LL*ways[i]*inside[j])%mod;
+        }
+    }
+    // dp[偶数の個数][奇数の個数][直近の距離の偶奇][直近の層の大きさ]
+    vector dp(n+1,vector(n+1,array<vector<Wide>,2>()));
+    dp[1][0][0].resize(2);
+    dp[1][0][0][1]={1};
+    for(int used=1;used<=n;++used){
+        for(int a=1;a<=used;++a){
+            int b=used-a;
+            for(int side=0;side<2;++side){
+                auto& states=dp[a][b][side];
+                for(int p=1;p<(int)states.size();++p){
+                    auto& row=states[p];
+                    if(row.empty())continue;
+                    for(auto& v:row)v%=mod;
+                    if(used==n){
+                        for(int i=0;i<(int)row.size();++i)ans[i]=(ans[i]+(long long)row[i])%mod;
+                        continue;
+                    }
+                    for(int q=1;q<=n-used;++q){
+                        int u=a+(side?q:0),v=b+(side?0:q);
+                        if(!useful(u,v))continue;
+                        auto& dest=dp[u][v][1-side];
+                        if((int)dest.size()<=q)dest.resize(q+1);
+                        Wide& out=dest[q];
+                        const auto& k=kernel[p][q];
+                        if(out.size()<row.size()+k.size()-1)out.resize(row.size()+k.size()-1);
+                        // 新しい層の頂点を選び、層内と直前の層への辺を独立に足す。
+                        for(int i=0;i<(int)row.size();++i){
+                            long long t=(long long)row[i]*choose[n-used][q]%mod;
+                            for(int j=0;j<(int)k.size();++j)out[i+j]+=t*k[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return ans;
+}

@@ -6,6 +6,7 @@ from itertools import count
 
 from choice_ir import bounds, cpp, op, uses, walk
 from continuations import Unsupported, check
+from flow_constraints import Incidence, System, decompose, incidence
 from flow_counts import (
     Binomial,
     PathSum,
@@ -223,6 +224,12 @@ def doubling(form, s, l):
 
 
 def expand(form, s, l, xs, remaining, stats):
+    if isinstance(form, System):
+        yield "difference" if len(form.changes) == 1 else "balance", lambda: incidence(form, s)
+        return
+    if isinstance(form, Incidence):
+        yield "components", lambda: decompose(form, s)
+        return
     if isinstance(form, Relaxation):
         yield "closure", lambda: closure(form, s)
         return

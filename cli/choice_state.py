@@ -1,6 +1,7 @@
 """State lifting from live constraints and separating continuations."""
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import permutations, product
 from math import factorial, prod
 from random import Random
@@ -333,19 +334,48 @@ def paths(ir, x, mod):
                         dest = mask | 1 << i
                         dp[dest] = objective(ir, mod, dp[dest], dp[mask])
         return objective(ir, mod, value(ir.initial, x, {}), dp[-1])
-    words = {w for name in ir.forbidden for w in x[name]}
-    prefixes = {""} | {w[:i] for w in words for i in range(1, len(w))}
-    dp = {"": 1}
+    # A literal suffix plus a set of observed matches is independent of the
+    # generated machine, which keeps a progress cursor per pattern.
+    contiguous = [(w, p.required) for p in ir.patterns if not p.subsequence for w in p.entries(x)]
+    subsequences = [(w, p.required) for p in ir.patterns if p.subsequence for w in p.entries(x)]
+    if any(req and len(w) > n for w, req in (*contiguous, *subsequences)):
+        return 0
+    prefixes = {""} | {w[:i] for w, _ in contiguous for i in range(1, len(w))}
+    needed = frozenset(w for w, required in contiguous if required)
+
+    @lru_cache(maxsize=2048)
+    def suffix(s):
+        hits = frozenset(w for w, _ in contiguous if s.endswith(w))
+        if any(w in hits and not required for w, required in contiguous):
+            return None, hits
+        return next(s[j:] for j in range(len(s) + 1) if s[j:] in prefixes), hits
+
+    dp = {("", frozenset(), (0,) * len(subsequences)): 1}
     for _ in range(n):
         level = {}
-        for prev, w in dp.items():
+        for (prev, found, progress), weight in dp.items():
             for letter in ir.decision.alphabet:
-                s = prev + letter
-                if not any(s.endswith(t) for t in words):
-                    dest = next(s[j:] for j in range(len(s) + 1) if s[j:] in prefixes)
-                    level[dest] = (level.get(dest, 0) + w) % mod
+                dest, hits = suffix(prev + letter)
+                if dest is None:
+                    continue
+                advance = tuple(
+                    j + int(j < len(w) and w[j] == letter)
+                    for j, (w, _) in zip(progress, subsequences, strict=True)
+                )
+                if any(j == len(w) and not req for j, (w, req) in zip(advance, subsequences, strict=True)):
+                    continue
+                key = dest, found | hits, advance
+                level[key] = (level.get(key, 0) + weight) % mod
         dp = level
-    return sum(dp.values()) % mod
+    return (
+        sum(
+            v
+            for (_, found, progress), v in dp.items()
+            if found == needed
+            and all((j == len(w)) == req for j, (w, req) in zip(progress, subsequences, strict=True))
+        )
+        % mod
+    )
 
 
 def valid_prefix(ir, s, n):
@@ -475,29 +505,59 @@ def configurations(ir, s, xs, budget):
             ir, (), mod, plan, ("prefix deadlines", "permutation multiplicity", "increasing population"), ()
         )
     elif d.domain == "word":
-        col = s.fields[ir.forbidden[0]]
-        length = col["element"]["max_size"]
-        check(1 <= col["element"]["min_size"] <= length <= 12 and n <= 2**62 and mod)
         size = len(d.alphabet)
-        m = s.fields[col["length"]]["max"]
-        # A continuation can distinguish only proper prefixes of a forbidden word.
-        states = 1 + sum(min(m, size**i) for i in range(1, length))
-        check(states <= 200)
-        cost = states * size * (m + 1) * length + min(n * states * size, 2 * n.bit_length() * states**3)
+        length = 1
+        total = matched = contiguous = 0
+        tracks = 1
+        for p in ir.patterns:
+            col = s.fields[p.field]
+            if p.many:
+                num = s.fields[col["length"]]["max"]
+                lo, hi = col["element"]["min_size"], col["element"]["max_size"]
+                check(not col.get("offset") and not col.get("power_of_two"))
+            else:
+                num = 1
+                axis = s.fields[col["length"]]
+                lo, hi = axis["min"], axis["max"]
+                check(not col.get("offset"))
+            check(1 <= lo <= hi <= 64 and num <= 2048)
+            total += num
+            length = max(length, hi)
+            if p.subsequence:
+                tracks *= (hi + int(p.required)) ** num
+                check(tracks <= 2**26)
+            else:
+                contiguous += num
+                matched += num * int(p.required)
+        check(total <= 2048 and n <= 2**62 and mod and matched < 28)
+        # All unsatisfied substring cursors are suffixes of a single
+        # longest prefix. Completed obligations never need to be revisited.
+        states = (1 + sum(min(contiguous, size**i) for i in range(1, length))) * tracks * (1 << matched)
+        check(states <= 2**26)
+        setup = size * total * length**3 + states * size * (total + 1) * (2 + states.bit_length())
+        direct = n * states * (size + 1)
+        power = 2 * max(1, n.bit_length()) * states**3
+        use_power = power < direct
+        cells = (
+            states * (size + 2 * total + 4)
+            + total * size * (length + 1)
+            + (3 * states**2 if use_power else 0)
+        )
         plan = Plan(
-            "choice-suffix",
-            "O(S |Σ| M L + min(N S |Σ|, S³ log N))",
-            cost,
-            3 * states**2,
-            memory + 32 * states**2,
+            "choice-power" if use_power else "choice-suffix",
+            "O(S³ log N + construction)" if use_power else "O(N S |Σ| + construction)",
+            setup + min(direct, power),
+            cells,
+            memory + 16 * cells + states * 192 + total * length * 48,
             "modint",
+            ("reachable product of prefix, occurrence and subsequence states",),
         )
         yield ChoiceModel(
             ir,
             (),
             mod,
             plan,
-            ("longest suffix that is a proper pattern prefix", "stationary transitions"),
+            ("prefix progress and absorbing matches", "stationary transitions"),
             (),
             length - 1,
         )
@@ -605,6 +665,36 @@ class WindowEnded(Exception):
     pass
 
 
+def pattern_probes(s, ir, xs):
+    # With a short horizon a random required pattern is usually too long
+    # to match. Force shared prefixes, duplicates and opposing obligations.
+    for i, x in enumerate(xs[:3]):
+        obj = x.copy()
+        for p in ir.patterns:
+            spec = s.fields[p.field]
+            if p.many:
+                col = spec["element"]
+                low, high = s.word_bounds(col, False)
+            else:
+                col = spec
+                low = high = x[spec["length"]]
+                if spec.get("implicit_length"):
+                    low, high = s.small_bounds(spec["length"])
+            alphabet = [c for c in ir.decision.alphabet if c in col["alphabet"]]
+            if not alphabet or high > 1024:
+                continue
+            length = min(high, low + int(i == 2))
+            words = []
+            for j, _ in enumerate(p.entries(x)):
+                start = 0 if i == 0 else (j if i == 1 else int(not p.required))
+                words.append("".join(alphabet[(start + k) % len(alphabet)] for k in range(length)))
+            obj[p.field] = words if p.many else words[0]
+            if not p.many and spec.get("implicit_length"):
+                obj[spec["length"]] = length
+        if s.within_small(obj) and s.domain.legal(obj):
+            xs[i] = obj
+
+
 def candidates(ir, s, oracle, args, log):
     if ir is None:
         return []
@@ -615,6 +705,8 @@ def candidates(ir, s, oracle, args, log):
         check(d.domain != "permutation" or s.small_bounds(d.length)[1] <= 10)
         rng = Random(args.seed ^ 0x246D)
         xs = [s.draw(rng, 3 + i, size=2 + i % 5) for i in range(8)]
+        if d.domain == "word":
+            pattern_probes(s, ir, xs)
         window = SearchWindow(oracle.budget)
         seen = set()
         from choice_schedule import alternatives
@@ -630,7 +722,9 @@ def candidates(ir, s, oracle, args, log):
                 continue
             if not models:
                 for x in xs:
-                    if x[d.length] <= 5 and len(d.alphabet) <= 3:
+                    if (d.domain == "word" and len(d.alphabet) ** x[d.length] <= 4096) or (
+                        d.domain != "word" and x[d.length] <= 5 and len(d.alphabet) <= 3
+                    ):
                         expected = oracle.ask(x)
                         if not s.same(replay_paths(ir, x, model.mod, window), expected):
                             log("choice-declined", reason="literal enumeration mismatch")

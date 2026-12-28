@@ -1,0 +1,63 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$mod>;
+    $traversal
+    Mint z=x.$point,left=$left,right=$right,link=Mint($factor)-1;
+    // 注目する鎖なし、鎖を開始済み、鎖内の注目する頂点も選択済み。
+    struct Cell{Mint free,open,marked;};
+    using Table=vector<vector<Cell>>;
+    auto table=[](int m){
+        Table a(m+1);
+        for(int i=0;i<=m;++i)a[i].resize(m-i+1);
+        return a;
+    };
+    auto visit=[&](auto&& self,int v)->Table{
+        int m=0;
+        auto dp=table(0);
+        dp[0][0].free=1;
+        // 前に置く鎖と後ろに置く鎖の個数を合わせる。注目する鎖は一つに限る。
+        for(int u:g[v]){
+            auto child=self(self,u);
+            int h=int(child.size())-1;
+            auto next=table(m+h);
+            for(int i=0;i<=m;++i)for(int j=0;i+j<=m;++j){
+                auto a=dp[i][j];
+                for(int k=0;k<=h;++k)for(int l=0;k+l<=h;++l){
+                    auto b=child[k][l];
+                    auto& c=next[i+k][j+l];
+                    c.free+=a.free*b.free;
+                    c.open+=a.open*b.free+a.free*b.open;
+                    c.marked+=a.marked*b.free+a.free*b.marked;
+                }
+            }
+            m+=h;
+            dp=move(next);
+        }
+        // この頂点を独立させるか、子孫を末尾とする鎖の一つに接続する。
+        Mint label=Mint($slope)*(v+1)+$offset;
+        auto next=table(m+1);
+        for(int i=0;i<=m;++i)for(int j=0;i+j<=m;++j){
+            auto a=dp[i][j];
+            auto extend=[&](Cell& c,Mint scale){
+                c.free+=a.free*scale;
+                c.open+=a.open*scale;
+                c.marked+=a.marked*scale;
+            };
+            extend(next[i+1][j],left);
+            extend(next[i][j+1],right);
+            auto& c=next[i][j];
+            extend(c,link*(i*left+j*right));
+            c.open+=left*(a.free+link*a.open);
+            c.marked+=label*(a.free+link*a.open)+right*link*a.marked;
+        }
+        return next;
+    };
+    auto dp=visit(visit,0);
+    vector<Mint> fac(n+1,1);
+    for(int i=1;i<=n;++i)fac[i]=fac[i-1]*i;
+    // 注目する鎖の両側をそれぞれ自由に並べる。
+    Mint ans=0;
+    for(int i=0;i<=n;++i)for(int j=0;i+j<=n;++j)ans+=dp[i][j].marked*fac[i]*fac[j];
+    return ans.val();
+}

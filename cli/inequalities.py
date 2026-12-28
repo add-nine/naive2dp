@@ -12,7 +12,7 @@ def owner(ref):
 
 @dataclass(frozen=True)
 class Bound:
-    """left <= floor((a * right**2 + b * right + c) / d)."""
+    """Upper bound given by a quadratic quotient or base**right + c."""
 
     left: str
     right: str
@@ -20,12 +20,15 @@ class Bound:
     b: int = 1
     c: int = 0
     d: int = 1
+    base: int = 0
 
     def upper(self, x):
+        if self.base:
+            return self.base**x + self.c
         return ((self.a * x + self.b) * x + self.c) // self.d
 
     def lower(self, y, lo, hi):
-        if not self.a:
+        if not self.a and not self.base:
             return -((self.c - y * self.d) // self.b)
         if self.upper(hi) < y:
             return hi + 1
@@ -41,9 +44,11 @@ class Bound:
 class Inequalities:
     def __init__(self, constraints, columns, fields):
         self.fields = fields
+        self.conditional = {k: v["when"] for k, v in columns.items() if "when" in v}
         self.optional = {}
         self.limits = {}
         self.parents = {}
+        self.floors = {}
         self.sums = {}
         self.products = {}
         graph = TopologicalSorter()
@@ -54,24 +59,50 @@ class Inequalities:
             for ref in (x, y):
                 spec = columns.get(ref, {})
                 require(
-                    spec.get("type") in ("int", "int64", "auto"),
+                    spec.get("type") in ("int", "int64", "auto")
+                    or (ref == x and spec.get("type") == "row" and not owner(y) and "length" not in spec),
                     f"expected integer at {ref}",
                 )
                 self.limits[ref] = [spec.get("min"), spec.get("max")]
             require(
-                not owner(y) or owner(x) == owner(y),
+                not owner(x) or not owner(y) or owner(x) == owner(y),
                 "use an upper bound from a scalar or the same record",
             )
+            if x in self.conditional or y in self.conditional:
+                require(
+                    x in self.conditional
+                    and (not owner(y) or self.conditional.get(x) == self.conditional.get(y)),
+                    "bound conditional fields by scalars or columns with the same condition",
+                )
             coeff = rule.get("coeff", [0, 1, 0, 1])
             require(
                 len(coeff) == 4 and all(type(v) is int for v in coeff),
                 "invalid integer bound",
             )
-            edge = Bound(x, y, *coeff)
+            base = rule.get("base", 0)
             require(
-                edge.d > 0 and (edge.a or edge.b > 0),
+                type(base) is int
+                and (
+                    not base or (2 <= base <= 10 and coeff[:2] == [0, 0] and coeff[3] == 1 and not owner(y))
+                ),
+                "invalid exponential bound",
+            )
+            edge = Bound(x, y, *coeff, base)
+            require(
+                edge.d > 0 and (edge.base or edge.a or edge.b > 0),
                 "expected an increasing upper bound",
             )
+            if not owner(x) and owner(y):
+                # A scalar lower endpoint is shared across all records.
+                field = fields[owner(y)]
+                require(
+                    (edge.a, edge.b, edge.d) == (0, 1, 1)
+                    and fields[field["length"]].get("min", 0) + field.get("offset", 0) > 0,
+                    "a scalar lower endpoint needs a nonempty array and a constant offset",
+                )
+                self.floors.setdefault(y, []).append(edge)
+                graph.add(y, x)
+                continue
             self.parents.setdefault(x, []).append(edge)
             graph.add(x, y)
             if array := owner(x):
@@ -81,6 +112,34 @@ class Inequalities:
                     self.optional[n] = empty
                     self.limits[n] = [empty, fields[n].get("max")]
                     graph.add(n)
+        # Propagate L <= A[i]+c <= U+c to the scalar inputs so even
+        # independent samples of L and U admit a complete row.
+        for key, edges in self.floors.items():
+            for low in edges:
+                if (hi := self.limits[key][1]) is not None:
+                    prev = self.limits[low.left][1]
+                    cap = hi + low.c
+                    self.limits[low.left][1] = min(cap, prev) if prev is not None else cap
+                for parent in self.parents.get(key, ()):
+                    require(not owner(parent.right), "the upper endpoint must be a scalar")
+                    link = Bound(
+                        low.left,
+                        parent.right,
+                        parent.a,
+                        parent.b,
+                        parent.c + low.c * parent.d,
+                        parent.d,
+                        parent.base,
+                    )
+                    if link.left == link.right:
+                        require(
+                            (link.a, link.b, link.d) == (0, 1, 1) and link.c >= 0, "incompatible endpoints"
+                        )
+                        continue
+                    if link not in self.parents.setdefault(link.left, []):
+                        self.parents[link.left].append(link)
+                        graph.add(link.left, link.right)
+        reserved = set()
         # Independent simplexes. Reserve the minimum of every unchosen term
         # when sampling, including at the production boundary.
         for rule in constraints:
@@ -92,12 +151,22 @@ class Inequalities:
             for key in terms:
                 spec = fields.get(key, {})
                 require(
-                    key not in self.limits
+                    key not in reserved
+                    and (
+                        key not in self.limits
+                        or (
+                            rule["kind"] == "product_bound"
+                            and key not in self.parents
+                            and key not in self.floors
+                            and key not in self.optional
+                        )
+                    )
                     and spec.get("type") in ("int", "int64", "auto")
                     and spec.get("min") is not None,
                     "sum bounds require independent integer fields with lower bounds",
                 )
-                self.limits[key] = [spec["min"], spec.get("max")]
+                reserved.add(key)
+                self.limits.setdefault(key, [spec["min"], spec.get("max")])
                 graph.add(key)
             if rule["kind"] == "product_bound":
                 require(
@@ -120,6 +189,13 @@ class Inequalities:
     def narrow(self, small):
         """Propagate upper limits to children, then required minima back to parents."""
         ranges = {k: list(small.get(k, v)) for k, v in self.limits.items()}
+        for row, edges in self.floors.items():
+            hi = ranges[row][1]
+            if hi is not None:
+                for edge in edges:
+                    cap = hi + edge.c
+                    old = ranges[edge.left][1]
+                    ranges[edge.left][1] = cap if old is None else min(old, cap)
         for terms, cap in self.sums.items():
             slack = cap - sum(ranges[k][0] for k in terms)
             if slack < 0:
@@ -147,6 +223,12 @@ class Inequalities:
                 inactive.update(refs)
         for x in self.order:
             lo, hi = ranges[x]
+            for edge in self.floors.get(x, ()):
+                start = ranges[edge.left][0]
+                if start is not None:
+                    low = start - edge.c
+                    lo = low if lo is None else max(lo, low)
+                    ranges[x][0] = lo
             if x in inactive:
                 # There are no values to read, even when the element's lower
                 # bound exceeds the upper bound at this particular length.
@@ -155,6 +237,11 @@ class Inequalities:
                 continue
             for edge in self.parents.get(x, ()):
                 start, end = ranges[edge.right]
+                if edge.base:
+                    require(
+                        start is not None and end is not None and 0 <= start <= end <= 62,
+                        "expected an exponent in [0,62]",
+                    )
                 if edge.a:
                     require(
                         start is not None
@@ -182,6 +269,29 @@ class Inequalities:
                     return None
                 if lo is None or needed > lo:
                     ranges[edge.right][0] = needed
+        # A coordinate minimum may have raised its parent dimension.
+        # Reserve that new minimum when bounding the other dimension.
+        changed = False
+        for (a, b), cap in self.products.items():
+            if ranges[a][0] * ranges[b][0] > cap:
+                return None
+            for k, other in ((a, b), (b, a)):
+                high = cap // ranges[other][0]
+                if ranges[k][1] > high:
+                    ranges[k][1] = high
+                    changed = True
+        if changed:
+            for x in self.order:
+                if x in inactive:
+                    continue
+                for edge in self.parents.get(x, ()):
+                    top = ranges[edge.right][1]
+                    if top is not None:
+                        high = edge.upper(top)
+                        if ranges[x][1] is None or ranges[x][1] > high:
+                            ranges[x][1] = high
+                        if ranges[x][0] is not None and ranges[x][0] > high:
+                            return None
         return ranges
 
     def window(self, small):
@@ -189,6 +299,11 @@ class Inequalities:
         if ranges is None:
             return None
         return {**small, **ranges}
+
+    def lower(self, key, values, low):
+        for edge in self.floors.get(key, ()):
+            low = max(low, values[edge.left] - edge.c)
+        return low
 
     def upper(self, key, values, high):
         for edge in self.parents.get(key, ()):
@@ -212,6 +327,7 @@ class Inequalities:
 
         def choose(key, i, values):
             lo, hi = limits[key]
+            lo = self.lower(key, values, lo)
             hi = self.upper(key, values, hi)
             require(lo <= hi, f"empty range at {key}")
             values[key] = pick(key, i, lo, hi)
@@ -251,6 +367,11 @@ class Inequalities:
             return False
         if any(sum(obj[k] for k in terms) > cap for terms, cap in self.sums.items()):
             return False
+        for key, edges in self.floors.items():
+            attr = key.partition("[*].")[2]
+            low = max(obj[e.left] - e.c for e in edges)
+            if any((row[attr] if attr else row) < low for row in obj[owner(key)]):
+                return False
         for key, edges in self.parents.items():
             array = owner(key)
             if not array:
@@ -258,12 +379,19 @@ class Inequalities:
                     return False
                 continue
             attr = key.partition("[*].")[2]
+            guard = self.conditional.get(key)
             for edge in edges:
+                rows = obj[array]
+                if guard:
+                    rows = (r for r in rows if r[guard["field"]] == guard["value"])
                 other = edge.right.partition("[*].")[2]
                 if not other:
                     cap = edge.upper(obj[edge.right])
-                    if any((row[attr] if attr else row) > cap for row in obj[array]):
+                    if self.fields[array]["element"]["type"] == "row":
+                        if any(v > cap for row in obj[array] for v in row):
+                            return False
+                    elif any((row[attr] if attr else row) > cap for row in rows):
                         return False
-                elif any(row[attr] > edge.upper(row[other]) for row in obj[array]):
+                elif any(row[attr] > edge.upper(row[other]) for row in rows):
                     return False
         return True

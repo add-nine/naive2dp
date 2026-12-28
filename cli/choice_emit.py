@@ -71,63 +71,79 @@ def permutation(m):
 
 
 def language(m):
+    from walks import repeat_cpp
+
     d = m.ir.decision
-    key = m.ir.forbidden[0]
-    alphabet = "".join(d.alphabet)
+    patterns = []
+    for p in m.ir.patterns:
+        word = "word" if p.many else f"x.{p.field}"
+        loop = f"for(const auto& word:x.{p.field})" if p.many else ""
+        flags = ", ".join(str(v).lower() for v in (p.required, p.subsequence))
+        patterns.append(f"{loop}add({word},{flags});")
     return f"""
     #include <atcoder/modint>
     Answer solve(const Input& x){{
-        using Mint = atcoder::static_modint<{m.mod}>;
-        string alphabet="{alphabet}";
-        // 末尾のうち、禁止語の先頭に一致する最長の部分だけを残す。
-        set<string> prefixes={{""}};
-        for(const auto& w:x.{key})
-            for(int j=1;j<(int)w.size();j++)prefixes.insert(w.substr(0,j));
-        vector<string> states={{""}};
-        map<string,int> id={{{{"",0}}}};
-        vector<vector<int>> edges;
-        for(int i=0;i<(int)states.size();++i){{
-            edges.emplace_back();
-            for(char c:alphabet){{
-                string s=states[i]+c;
-                bool ok=true;
-                for(const auto& w:x.{key})if(s.ends_with(w)){{ok=false;break;}}
-                if(!ok)continue;
-                while(!prefixes.contains(s))s.erase(0,1);
-                auto [it,added]=id.emplace(s,(int)states.size());
-                if(added)states.push_back(s);
-                edges[i].push_back(it->second);
-            }}
-        }}
-        int size=states.size();
-        vector<Mint> dp(size);
-        dp[0]=1;
-        long long n=x.{d.length};
-        if(n<=2LL*size*size){{
-            while(n--){{
-                vector<Mint> next(size);
-                for(int i=0;i<size;++i)for(int j:edges[i])next[j]+=dp[i];
-                dp.swap(next);
-            }}
-        }} else {{
-            // 同じ遷移の繰り返しを二進法でまとめる。
-            using Matrix=vector<vector<Mint>>;
-            Matrix a(size,vector<Mint>(size));
-            for(int i=0;i<size;++i)for(int j:edges[i])a[i][j]++;
-            while(n){{
-                if(n&1){{
-                    vector<Mint> next(size);
-                    for(int i=0;i<size;++i)for(int j=0;j<size;++j)next[j]+=dp[i]*a[i][j];
-                    dp.swap(next);
+        using V=atcoder::static_modint<{m.mod}>;
+        const string alphabet="{"".join(d.alphabet)}";
+        const int kinds=alphabet.size();
+        vector<vector<vector<int>>> go;
+        vector<int> goal;
+        auto add=[&](const string& word,bool required,bool subsequence){{
+            int len=word.size();
+            goal.push_back(required?len:-1);
+            // 一致した長さごとに、次の一文字で進む先を求める。
+            vector table(len+1,vector<int>(kinds,len));
+            for(int j=0;j<len;++j)for(int c=0;c<kinds;++c){{
+                int next=j+(word[j]==alphabet[c]);
+                if(!subsequence && next==j){{
+                    string s=word.substr(0,j)+alphabet[c];
+                    while(next && !s.ends_with(word.substr(0,next)))--next;
                 }}
-                if(!(n>>=1))break;
-                Matrix b(size,vector<Mint>(size));
-                for(int i=0;i<size;++i)for(int k=0;k<size;++k)for(int j=0;j<size;++j)
-                    b[i][j]+=a[i][k]*a[k][j];
-                a.swap(b);
+                table[j][c]=(next==len&&!required)?-1:next;
+            }}
+            go.push_back(move(table));
+        }};
+        {chr(10).join(patterns)}
+        // 到達できる状態だけを登録し、禁止条件を満たした遷移は捨てる。
+        using State=vector<int>;
+        vector<State> states(1,State(go.size()));
+        map<State,int> id={{{{states[0],0}}}};
+        vector<vector<int>> to;
+        for(int i=0;i<ssize(states);++i){{
+            to.emplace_back();
+            for(int c=0;c<kinds;++c){{
+                State next=states[i];
+                bool valid=true;
+                for(int j=0;j<ssize(next);++j){{
+                    next[j]=go[j][next[j]][c];
+                    if(next[j]<0){{valid=false;break;}}
+                }}
+                if(!valid)continue;
+                auto [it,added]=id.emplace(next,states.size());
+                if(added)states.push_back(move(next));
+                to[i].push_back(it->second);
             }}
         }}
-        return accumulate(dp.begin(),dp.end(),Mint(0)).val();
+        int n=states.size();
+        long long steps=x.{d.length};
+        const V zero=0;
+        auto combine=[](V a,V b){{return a+b;}};
+        auto extend=[](V a,V b){{return a*b;}};
+        auto edges=[&](auto add_edge){{
+            for(int i=0;i<n;++i)for(int j:to[i])add_edge(i,j,1);
+        }};
+        vector<V> dp(n);
+        dp[0]=1;
+        {repeat_cpp(m.schedule.schedule == "choice-power")}
+        // 全ての必須条件が成立している状態を集計する。
+        V ans=0;
+        for(int i=0;i<n;++i){{
+            bool ok=true;
+            for(int j=0;j<ssize(goal);++j)
+                if(goal[j]>=0 && states[i][j]!=goal[j])ok=false;
+            if(ok)ans+=dp[i];
+        }}
+        return ans.val();
     }}
     """
 

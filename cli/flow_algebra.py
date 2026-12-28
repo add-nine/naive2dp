@@ -2,10 +2,156 @@
 
 from math import isqrt
 
-from choice_ir import bounds, cpp, op, subst
+from choice_ir import bounds, cpp, op, subst, uses, walk
 from continuations import check
 from flow_ir import increment
-from flow_plan import invariant, lifted, limit, machine, safe_items
+from flow_plan import Layer, invariant, lifted, limit, machine, safe_items
+from series_product import product_tree, rational_halving
+
+
+def zeta_axis(reduction, upper, stride, size):
+    """An elementary cumulative transform and its inverse on one coordinate."""
+    if reduction in ("&", "|"):
+        dst, src = ("i", "i-bit") if reduction == "|" else ("i-bit", "i")
+        change = f"""
+        for(int bit=1;bit<=U;bit*=2)
+            for(int i=0;i<=U;++i)if(i&bit)combine({dst},{src});"""
+    elif reduction == "gcd":
+        change = """
+        // 0 は全ての正整数の倍数。逆変換では大きい値から順に引く。
+        for(int k=1;k<=U;++k){
+            int i=inverse?U+1-k:k;
+            combine(i,0);
+            for(int j=i+i;j<=U;j+=i)combine(i,j);
+        }"""
+    else:
+        change = (
+            "for(int k=1;k<=U;++k){int i=inverse?k:U+1-k;combine(i-1,i);}"
+            if reduction == "min"
+            else "for(int k=1;k<=U;++k){int i=inverse?U+1-k:k;combine(i,i-1);}"
+        )
+    loops = ""
+    if upper + 1 != size:
+        loops = f"""
+        for(int base=0;base<{size};base+={stride * (upper + 1)})
+        for(int offset=base;offset<base+{stride};++offset)"""
+
+    def at(i):
+        if not loops:
+            return i
+        return "offset+" + i + (f"*{stride}" if stride > 1 else "")
+
+    return f"""
+    {loops}{{
+        constexpr int U={upper};
+        auto combine=[&](int to,int from){{
+            if(inverse)count[{at("to")}]-=count[{at("from")}];
+            else count[{at("to")}]+=count[{at("from")}];
+        }};
+        {change}
+    }}"""
+
+
+def zeta_power(ir, s, l):
+    """Count joint outcomes in a product of orders preserved by repeated choices."""
+    mod = s.output.get("modulus")
+    check(mod and 1 < mod < 2**31 and ir.reduction == "count" and ir.default == 0)
+    check(not ir.preconditions and not ir.excluded_constant_paths and not ir.controller)
+    check(l.active and not ir.each and not ir.starts and ir.empty is None)
+    (edge,) = lifted(ir, l)
+    d = edge.domain
+    check(d and d.step == 1 and invariant(d.start) and invariant(d.stop) and not edge.weight)
+    lo, hi = limit(s, d.start)[0], limit(s, d.stop)[1] - int(not d.inclusive)
+    check(0 <= lo <= hi < 2**30)
+
+    def option(t):
+        # The row must describe exactly the same choices at every layer.
+        check(not uses(t, "i"))
+        if any(op(v) in ("item", "cell", "lookup", "member") for v in walk(t)):
+            check(not d.inclusive)
+            safe_items(subst(t, {"u": "i"}), s, Layer(0, d.stop, hi + 1, "i", ()))
+        return bounds(t, s, l.n, {"u": (lo, hi)})
+
+    for test in edge.guards:
+        option(test)
+    sizes = []
+    index = []
+    size = 1
+    final = {ir.keys[l.clock]: subst(l.pos, {"i": l.size})}
+    origin = final.copy()
+    relations = {
+        "gcd": "倍数",
+        "min": "下限",
+        "max": "上限",
+        "&": "指定ビットを全て含む",
+        "|": "指定ビットに含まれる",
+    }
+    for j in l.active:
+        key = ir.keys[j]
+        reduction, left, right = edge.dest[j]
+        check(reduction in relations and key in (left, right) and invariant(ir.initial[j]))
+        item = right if left == key else left
+        low, upper = option(item)
+        check(low >= 0)
+        if reduction in ("&", "|"):
+            upper = (1 << upper.bit_length()) - 1
+        sizes.append((reduction, upper, size))
+        index.append(cpp(item) + (f"*{size}" if size > 1 else ""))
+        digit = "v" if size == 1 else ("/", "v", size)
+        if len(l.active) > 1:
+            digit = ("%", digit, upper + 1)
+        final[key] = (reduction, ir.initial[j], digit)
+        origin[key] = ir.initial[j]
+        size *= upper + 1
+        check(size < 2**29)
+
+    result = ir.payoff
+    for test in reversed(ir.accept):
+        result = ("?", test, result, 0)
+    check(all(op(v) not in ("item", "cell", "lookup", "member") for v in walk(result)))
+
+    def readout(replacements):
+        expr = subst(result, replacements)
+        bounds(expr, s, l.n, {"v": (0, size - 1)})
+        return cpp(expr)
+
+    empty = f"if(!({cpp(l.size)}))return Mint({readout(origin)}).val();" if limit(s, l.size)[0] == 0 else ""
+    relation = "・".join(relations[t] for t, _, _ in sizes)
+    change = "".join(zeta_axis(*axis, size) for axis in sizes)
+    guard = " && ".join(map(cpp, edge.guards))
+    code = f"""
+    #include <atcoder/modint>
+    Answer solve(const Input& x){{
+        using Mint=atcoder::static_modint<{mod}>;
+        {empty}
+        vector<Mint> count({size});
+        for(long long u={cpp(d.start)};u{"<=" if d.inclusive else "<"}{cpp(d.stop)};++u)
+            {f"if({guard})" if guard else ""}++count[{" + ".join(index)}];
+        auto transform=[&](bool inverse){{
+            {change}
+        }};
+        // 「{relation}」の条件を満たす選択肢を数え、全段で満たす選び方を累乗で求める。
+        transform(false);
+        for(auto& v:count)v=v.pow({cpp(l.size)});
+        transform(true);
+        Mint ans=0;
+        for(long long v=0;v<{size};++v)ans+=count[v]*Mint({readout(final)});
+        return ans.val();
+    }}
+    """
+    return machine(
+        s,
+        ir,
+        "flow-zeta",
+        "O(K D + S (log S + D + log N))",
+        4 * (hi - lo + 1) * len(sizes)
+        + size * (8 * len(sizes) + 4 * size.bit_length() + 3 * l.n.bit_length()),
+        size,
+        4 * size,
+        ["independent identical choices", "componentwise order predicates", "invert joint cumulative counts"],
+        [relation + "による累積個数"],
+        code,
+    )
 
 
 def product_classes(ir, s, l):
@@ -84,6 +230,9 @@ def progression(ir, s, l):
     check(0 <= low <= max_k < 2**63)
     degree = l.n * hi + int(ir.payoff == 1)
     work = (degree + 1) * (degree.bit_length() + 1) * (l.n.bit_length() + 4 * max(1, max_k.bit_length()))
+    leaf = f"""int i=l;
+    Poly f(({cpp(d.step)})+1);
+    f[0]=1;f.back()=-1;"""
     code = f"""
     #include <atcoder/convolution>
     Answer solve(const Input& x){{
@@ -92,31 +241,10 @@ def progression(ir, s, l):
         const int n={cpp(l.size)};
         long long k={cpp(ir.initial[a])};
         // 等間隔に選べる量の生成関数を作り、分母を分割統治で掛ける。
-        auto product=[&](auto&& self,int lo,int hi)->Poly{{
-            if(lo==hi)return {{1}};
-            if(lo+1==hi){{
-                int i=lo;
-                Poly f(({cpp(d.step)})+1);
-                f[0]=1;f.back()=-1;return f;
-            }}
-            int mid=(lo+hi)/2;
-            return atcoder::convolution(self(self,lo,mid),self(self,mid,hi));
-        }};
+        {product_tree(leaf)}
         Poly p={{1}},q=product(product,0,n);
         {"q=atcoder::convolution(q,Poly{1,-1});" if ir.payoff == 1 else ""}
-        // Q(-z) を掛けると分母は偶数次だけになる。必要な係数の偶奇を選んで次数を半分にする。
-        auto parity=[](const Poly& src,int bit){{
-            Poly dst;
-            for(int j=bit;j<(int)src.size();j+=2)dst.push_back(src[j]);
-            return dst;
-        }};
-        for(;k;k>>=1){{
-            auto neg=q;
-            for(int j=1;j<(int)neg.size();j+=2)neg[j]=-neg[j];
-            p=parity(atcoder::convolution(p,neg),k&1);
-            q=parity(atcoder::convolution(q,neg),0);
-            if(p.empty())return 0;
-        }}
+        {rational_halving()}
         return (p[0]/q[0]).val();
     }}"""
     return machine(

@@ -1,0 +1,82 @@
+#include <atcoder/modint>
+using Mint=atcoder::static_modint<$MOD>;
+using Mask=unsigned;
+
+struct PairWeight {
+    Mint same,other;
+};
+
+struct Graph {
+    Mask adj[31]{};
+    PairWeight w[31][31];
+    void remove(int u,int v){
+        adj[u]^=1u<<v;
+        adj[v]^=1u<<u;
+    }
+    void put(int u,int v,PairWeight e){
+        if(adj[u]>>v&1){
+            e.same*=w[u][v].same;
+            e.other*=w[u][v].other;
+            remove(u,v);
+        }
+        adj[u]|=1u<<v;
+        adj[v]|=1u<<u;
+        w[u][v]=w[v][u]=e;
+    }
+};
+
+Mint sum_colors(Graph& g,Mask active,Mint k){
+    Mint factor=1;
+    while(active){
+        int v=-1,degree=32;
+        for(Mask t=active;t;t&=t-1){
+            int i=countr_zero(t);
+            if(popcount(g.adj[i])<degree){
+                degree=popcount(g.adj[i]);
+                v=i;
+            }
+        }
+        active^=1u<<v;
+        if(degree==0){
+            factor*=k;
+            continue;
+        }
+        int a=countr_zero(g.adj[v]);
+        auto [s,d]=g.w[v][a];
+        g.remove(v,a);
+        if(degree==1){
+            factor*=s+(k-1)*d;
+        }else if(degree==2){
+            // 中間の色を全て足し、残る二頂点の色の一致・不一致に応じた辺に置き換える。
+            int b=countr_zero(g.adj[v]);
+            auto [p,q]=g.w[v][b];
+            g.remove(v,b);
+            g.put(a,b,{s*p+(k-1)*d*q,s*q+d*p+(k-2)*d*q});
+        }else{
+            // 辺を削除した項と、両端が同色となるように縮約した項に分ける。
+            Mint ans=0;
+            if(d!=0){
+                Graph copy=g;
+                ans+=d*sum_colors(copy,active|(1u<<v),k);
+            }
+            if(s!=d){
+                for(Mask t=g.adj[v];t;t&=t-1){
+                    int u=countr_zero(t);
+                    g.remove(v,u);
+                    g.put(a,u,g.w[v][u]);
+                }
+                ans+=(s-d)*sum_colors(g,active,k);
+            }
+            return factor*ans;
+        }
+        if(factor==0)return 0;
+    }
+    return factor;
+}
+
+Answer solve(const Input& x){
+    Graph g;
+    for(auto e:x.$E)g.put(e.$U-1,e.$V-1,{$SAME,$DIFF});
+    Mint colors=Mint($A)*x.$K+$B;
+    return sum_colors(g,(1u<<x.$N)-1,colors).val();
+}

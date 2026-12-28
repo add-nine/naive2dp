@@ -4,7 +4,7 @@ from copy import copy
 from random import Random
 
 from decompose import decompose
-from identify import observations
+from identify import consistent, discriminate
 from indexed import NoSchedule
 
 MAX_TASKS = 12
@@ -93,6 +93,8 @@ class Planner:
         rejected = False
 
         def log(stage, **data):
+            if stage == "linear-probes":
+                step.setdefault("experiments", []).append(data)
             self.log(stage, task=task, **data)
 
         def collect(rules):
@@ -147,30 +149,10 @@ class Planner:
         return None
 
     def compare(self, schema, oracle, models):
-        def filter_on(x, y):
-            out = []
-            for m in models:
-                oracle.budget.remaining()
-                if schema.same(m.evaluate(x), y):
-                    out.append(m)
-            return out
-
-        for x, y in observations(schema, oracle):
-            models = filter_on(x, y)
-            if not models:
-                return []
+        models = consistent(schema, oracle, models)
         # Only spend another query on a disagreement. This seed is distinct
         # from both provider probes and the independent submission checks.
         rng = Random(self.args.seed ^ 0x714DB)
-        for i in range(24):
-            if len(models) < 2:
-                break
-            oracle.budget.remaining()
-            x = schema.draw(rng, i + 3, size=1 + i % 9)
-            if schema.encode(x) in oracle.observed:
-                continue
-            values = [m.evaluate(x) for m in models]
-            if any(not schema.same(values[0], v) for v in values[1:]):
-                y = oracle.ask(x)
-                models = [m for m, v in zip(models, values, strict=True) if schema.same(y, v)]
+        probes = (schema.draw(rng, i + 3, size=1 + i % 9) for i in range(24))
+        models, _ = discriminate(schema, oracle, models, probes)
         return models

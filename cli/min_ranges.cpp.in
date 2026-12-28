@@ -1,0 +1,64 @@
+@HEADER
+Answer solve(const Input& x){
+    const auto& a=x.$ROW;
+    const auto& query=x.$OPS;
+    int n=a.size();
+    Answer ans(query.size());
+    vector<Row> part(n);
+    auto visit=[&](auto&& self,int l,int r,vector<int> ids)->void{
+        if(ids.empty())return;
+        if(r-l==1){
+            long long best=inf;
+            transitions(a[l],[&](int i,int j,long long w){if(i==0 && !finish[j])best=min(best,w);});
+            for(int id:ids)ans[id]=best;
+            return;
+        }
+        int m=(l+r)/2;
+        vector<int> left,right,across;
+        for(int id:ids){
+            auto op=query[id];
+            if(op.$V<=m)left.push_back(id);
+            else if(op.$I>m)right.push_back(id);
+            else across.push_back(id);
+        }
+        if(!across.empty()){
+            // 中点をまたぐ区間だけを処理する。左側では初期状態から中点までの費用を残す。
+            auto curr=unit_matrix();
+            for(int i=m-1;i>=l;--i){
+                Matrix next;
+                for(auto& row:next)row.fill(inf);
+                transitions(a[i],[&](int u,int v,long long w){
+                    for(int j=0;j<dim;++j)next[u][j]=min(next[u][j],w+curr[v][j]);
+                });
+                curr=next;
+                part[i]=curr[0];
+            }
+            // 右側では中点から終状態までの費用を残す。
+            curr=unit_matrix();
+            for(int i=m;i<r;++i){
+                Matrix next;
+                for(auto& row:next)row.fill(inf);
+                transitions(a[i],[&](int u,int v,long long w){
+                    for(int j=0;j<dim;++j)next[v][j]=min(next[v][j],w+curr[u][j]);
+                });
+                curr=next;
+                part[i].fill(inf);
+                for(int u=0;u<dim;++u)if(!finish[u])
+                    for(int j=0;j<dim;++j)part[i][j]=min(part[i][j],curr[u][j]);
+            }
+            for(int id:across){
+                auto op=query[id];
+                long long best=inf;
+                for(int j=0;j<dim;++j)best=min(best,part[op.$I-1][j]+part[op.$V-1][j]);
+                ans[id]=best;
+            }
+        }
+        vector<int>().swap(ids);
+        self(self,l,m,move(left));
+        self(self,m,r,move(right));
+    };
+    vector<int> ids(query.size());
+    iota(ids.begin(),ids.end(),0);
+    visit(visit,0,n,move(ids));
+    return ans;
+}

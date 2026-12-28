@@ -28,6 +28,7 @@ class Domain:
     base: int
     limit: int
     mod: int
+    size: str = ""
 
     def input(self, n, k):
         obj = {}
@@ -37,6 +38,9 @@ class Domain:
         else:
             obj[self.field] = n
         if self.parameter:
+            if self.size:
+                obj[self.size] = len(k)
+                k = list(k)
             obj[self.parameter] = k
         return obj
 
@@ -47,11 +51,27 @@ class Domain:
 
 def digit_width(schema, length):
     """Largest width whose entire radix domain fits the difference learner."""
+    if len(schema.fields) == 4:
+        words = [v for v in schema.fields.values() if v["type"] == "string" and v["length"] == length]
+        arrays = [v for v in schema.fields.values() if v["type"] == "array"]
+        if len(words) != 1 or len(arrays) != 1:
+            return
+        item = arrays[0]["element"]
+        if (
+            arrays[0]["length"] == length
+            or any(v["type"] == "string" and v.get("offset") for v in schema.fields.values())
+            or arrays[0].get("offset")
+            or item["type"] not in ("int", "int64")
+            or item["min"] != 0
+            or item["max"] != len(words[0]["alphabet"]) - 1
+        ):
+            return
+    elif not 2 <= len(schema.fields) <= 3 or any(v["type"] == "array" for v in schema.fields.values()):
+        return
     if (
         schema.kind not in ("int", "int64", "modular")
         or schema.fields[length]["min"] != 1
-        or not 2 <= len(schema.fields) <= 3
-        or any(f["type"] not in ("int", "int64", "string") for f in schema.fields.values())
+        or any(f["type"] not in ("int", "int64", "string", "array") for f in schema.fields.values())
     ):
         return
     words = [f for f in schema.fields.values() if f["type"] == "string"]
@@ -65,6 +85,52 @@ def digit_width(schema, length):
     while base ** (width + 1) - 1 <= MAX_ENUMERATION:
         width += 1
     return width
+
+
+def fold_layouts(schema):
+    fields = schema.fields
+    mod = schema.output.get("modulus", 0)
+    if schema.kind not in ("modular", "int64", "int") or mod >= 2**31:
+        return
+    if len(fields) == 2 and all(f["type"] in ("int", "int64") for f in fields.values()):
+        for key, spec in fields.items():
+            arg = next(iter(fields.keys() - {key}))
+            lo, hi = schema.small_bounds(key)
+            l, h = schema.small_bounds(arg)
+            if (
+                spec["min"] == lo == 1
+                and 32 <= hi <= MAX_ENUMERATION
+                and 0 <= l <= 1
+                and h >= 4
+                and fields[arg]["min"] >= 0
+                and fields[arg]["max"] < 2**56
+                and (mod or spec["max"] < 2 ** (31 if schema.kind == "int" else 63))
+            ):
+                yield Domain(key, "", arg, 10, len(str(spec["max"])), mod), hi
+    if len(fields) != 4 or not mod:
+        return
+    strings = [k for k, v in fields.items() if v["type"] == "string"]
+    arrays = [k for k, v in fields.items() if v["type"] == "array"]
+    if len(arrays) != 1 or len(strings) != 1:
+        return
+    key, arg = strings[0], arrays[0]
+    name, size = fields[key]["length"], fields[arg]["length"]
+    w = digit_width(schema, name)
+    if not w:
+        return
+    lo, hi = schema.small_bounds(name)
+    b = len(fields[key]["alphabet"])
+    l, h = schema.small_bounds(size)
+    if (
+        lo == 1
+        and hi <= w
+        and b >= 3
+        and b**hi > 2 * b + 1
+        and l <= 1
+        and h >= 2
+        and schema.small_bounds(arg + "[$i]") == (0, b - 1)
+    ):
+        yield Domain(key, name, arg, b, fields[name]["max"], mod, size), b**hi - 1
 
 
 def layout(schema):
@@ -398,7 +464,9 @@ def probes(domain, upper, schema):
 def infer_digits(schema, oracle, log):
     spec = layout(schema)
     if not spec:
-        return []
+        from digit_fold import infer_fold
+
+        return infer_fold(schema, oracle, log)
     domain, upper = spec
     queries = list(dict.fromkeys(probes(domain, upper, schema)))
     # Probe a few long and short prefixes before paying for wider products.
@@ -444,3 +512,186 @@ def fit(domain, schema, oracle, log, max_width):
             candidates=len(models),
         )
     return models
+
+
+@dataclass(frozen=True)
+class DigitPairs:
+    upper: str
+    target: str
+    first: int
+    sizes: tuple
+    low: int
+    stride: int
+    unit: int
+    mod: int
+
+    def describe(self):
+        return {"topology": "radix pair", "operator": "superincreasing difference", **asdict(self)}
+
+    def evaluate(self, x):
+        # Direct bounded-knapsack interpretation of the hypothesized digit
+        # weights, independent of the monotonicity shortcut in the solver.
+        if x[self.target] % self.unit:
+            return 0
+        target = x[self.target] // self.unit
+        total = 0
+        for i in range(x[self.upper] - self.first):
+            count = self.sizes[min(i, len(self.sizes) - 1)]
+            left = self.low + i * self.stride
+            for k in range(1, x[self.upper] - self.first - i + 1):
+                right = left + k * self.stride
+                weight = k
+                base = left
+                reach = {0}
+                while weight <= target:
+                    reach = {a + b * weight for a in reach for b in range(count) if a + b * weight <= target}
+                    weight = weight * right + k * base
+                    base *= left
+                if target in reach:
+                    total += count
+        return total % self.mod
+
+    def bounded_evaluate(self, x):
+        if x[self.upper] <= 40 and x[self.target] <= 400:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        upper = s.fields[self.upper]["max"]
+        limit = s.fields[self.target]["max"] // self.unit
+        if upper >= 1 << 60 or not 0 < limit <= 10**7 or self.stride * limit + self.low > 1 << 31:
+            return
+        # At gap k there are no more than limit/(2*stride*k) choices
+        # of the smaller endpoint for which a second digit fits.
+        from math import log
+
+        height = limit.bit_length()
+        pairs = int(limit * (1 + log(limit)) / (2 * self.stride)) + 1
+        work = (8 * height + 5) * pairs + 10 * limit + 32 * len(self.sizes)
+        yield Plan(
+            "paired-radices",
+            "O(X log² X)",
+            work,
+            2 * height + len(self.sizes),
+            65536,
+            "modint",
+            (
+                "affine radices and a stationary digit cap beyond the observed prefix",
+                "positive digit weights strictly dominate the lower positions",
+            ),
+        )
+
+    def cpp(self, plan):
+        return f"""
+        #include <atcoder/modint>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.mod}>;
+            constexpr int count[]={{{", ".join(map(str, self.sizes))}}};
+            constexpr int last={len(self.sizes) - 1};
+            if(x.{self.target}%{self.unit})return 0;
+            int target=x.{self.target}/{self.unit};
+            long long span=(long long)x.{self.upper}-{self.first};
+            Mint ans=0;
+            // 最小の重みだけで作れる場合は、桁の候補数が一定の範囲を一括で数える。
+            for(int gap=1;gap<=target&&gap<=span;++gap){{
+                if(target%gap)continue;
+                int first=target/gap;
+                for(int i=0;i<last&&i<=span-gap;++i)
+                    if(first<count[i])ans+=count[i];
+                if(first<count[last]&&span-gap>=last)
+                    ans+=Mint(span-gap-last+1)*count[last];
+                // 二桁目が収まる組に限り、正規化した桁の重みを順に作る。
+                for(int i=0;i<=span-gap;++i){{
+                    long long l={self.low}+{self.stride}LL*i,r=l+{self.stride}LL*gap;
+                    if(l+r>first)break;
+                    int base=count[min(i,last)];
+                    if(first<base)continue;
+                    int w[32]={{1}},len=1;
+                    long long a=l;
+                    for(long long v=l+r;v<=first;){{
+                        w[len++]=v;
+                        a*=l;
+                        v=v*r+a;
+                    }}
+                    // 上位の一桁の重みは、下位の桁の合計の最大値より大きい。
+                    int rem=first;
+                    bool ok=true;
+                    while(len){{
+                        int v=w[--len];
+                        if(rem/v>=base){{ok=false;break;}}
+                        rem%=v;
+                    }}
+                    if(ok)ans+=base;
+                }}
+            }}
+            return ans.val();
+        }}"""
+
+
+def infer_digit_pairs(s, oracle, seed, log):
+    from math import isqrt
+
+    from history import matches_observations
+
+    if (
+        s.domain.constraints
+        or s.domain.cases
+        or s.missing is not None
+        or s.shifted
+        or not 64 < s.output["modulus"] < 1 << 30
+        or any(f["type"] not in ("int", "int64") or f["min"] != 1 for f in s.fields.values())
+    ):
+        return []
+    n, x = sorted(s.fields, key=lambda k: -s.fields[k]["max"])
+    a, h = s.small_bounds(n)
+    b, w = s.small_bounds(x)
+    if a != b or a != 1 or not 7 <= h <= 32 or not 19 <= w <= 200:
+        return []
+    p = s.output["modulus"]
+
+    def ask(i, t):
+        return oracle.ask({n: i, x: t})
+
+    # The first positive target isolates consecutive radices and a single
+    # nonzero digit. Its first differences give the free digit multiplicity.
+    for unit in range(1, 5):
+        values = [ask(i, unit) for i in range(1, h + 1)]
+        if not any(values):
+            continue
+        i = next(i for i, t in enumerate(values) if t)
+        sizes = tuple((values[k] - values[k - 1]) % p for k in range(i, h))
+        if not i or len(sizes) < 3 or not 2 <= min(sizes) <= max(sizes) <= 36 or len(set(sizes[-3:])) != 1:
+            return []
+        # With only one pair, each first missing sum must be the next
+        # place value. Three such values determine two affine radices.
+        reachable = {0}
+        places = []
+        for t in range(1, w // unit + 1):
+            result = ask(i + 1, t * unit)
+            if result not in (0, sizes[0]) or not result and t in reachable:
+                return []
+            if result and t not in reachable:
+                places.append(t)
+                reachable = {r + t * j for r in reachable for j in range(sizes[0]) if r + t * j <= w // unit}
+                if len(places) == 3:
+                    break
+        if len(places) != 3 or places[0] != 1:
+            return []
+        _, pair, triple = places
+        delta = 4 * triple - 3 * pair * pair
+        if delta <= 0 or isqrt(delta) ** 2 != delta:
+            return []
+        step = isqrt(delta)
+        low = (pair - step) // 2
+        if 2 * low + step != pair or any(c > low + j * step for j, c in enumerate(sizes)):
+            return []
+        model = DigitPairs(n, x, i, sizes, low, step, unit, p)
+        rng = Random(seed ^ 0x1212)
+        for _ in range(36):
+            obj = {n: rng.randint(1, h), x: rng.randint(1, w)}
+            if model.evaluate(obj) != oracle.ask(obj):
+                return []
+        if not matches_observations(s, model, oracle):
+            return []
+        log("paired-radices", **model.describe())
+        return [model]
+    return []

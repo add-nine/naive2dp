@@ -211,3 +211,175 @@ def infer_marginals(schema, oracle, seed, log):
     m = live[0]
     log("concave-balance", take=m.take, give=m.give, capacity=m.capacity, cost=m.cost, credit=m.credit)
     return live
+
+
+@dataclass(frozen=True)
+class PrefixBudgets:
+    length: str
+    count: str
+    data: tuple
+    end: Column
+    budget: Column
+    rewards: tuple
+    sign: int
+
+    def describe(self):
+        return {"topology": "prefix budgets", "operator": "exact max-plus convolution", **asdict(self)}
+
+    def evaluate(self, x):
+        dp = [[0]]
+        for i in range(x[self.length]):
+            row = [1, *(c.value(x, i) for c in self.data)]
+            gain = [self.sign * sum(u * v for u, v in zip(coeff, row)) for coeff in self.rewards]
+            prev = dp[-1]
+            dp.append(
+                [
+                    max(v + prev[j - t] for t, v in enumerate(gain) if 0 <= j - t < len(prev))
+                    for j in range(len(prev) + 2)
+                ]
+            )
+        return [self.sign * dp[self.end.value(x, i)][self.budget.value(x, i)] for i in range(x[self.count])]
+
+    def bounded_evaluate(self, x):
+        if x[self.length] <= 128:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        n, q = (s.fields[k]["max"] for k in (self.length, self.count))
+        bound = [1, *(max(abs(c.minimum), abs(c.maximum)) for c in self.data)]
+        if (
+            n >= 1 << 27
+            or q >= 1 << 28
+            or any(
+                (n + 2) * sum(abs(u) * v for u, v in zip(coeff, bound)) >= 1 << 58
+                or max(map(abs, coeff)) >= 1 << 60
+                for coeff in self.rewards
+            )
+        ):
+            return
+        t, u = (
+            s.domain.total.get(k, m * (s.domain.cases or {}).get("max", 1))
+            for k, m in ((self.length, n), (self.count, q))
+        )
+        cost = (t * 32 + u * 72) * (n + q).bit_length()
+        yield Plan(
+            "prefix-budgets",
+            "O((N+Q) log(N+Q))",
+            cost,
+            40 * n + 4 * q,
+            s.input_bytes() + n * 424 + q * 48 + 65536,
+            assumptions=(
+                "each position contributes one independent affine reward at cost 0, 1 or 2",
+                "queries specify an exact budget on a prefix",
+            ),
+        )
+
+    def cpp(self, plan):
+        from pathlib import Path
+
+        def expr(j):
+            return linear_cpp(
+                [self.sign * v for v in self.rewards[j]],
+                ["1", *("static_cast<long long>(" + c.cpp() + ")" for c in self.data)],
+            )
+
+        return (
+            Path(__file__)
+            .with_name("prefix_budgets.cpp.in")
+            .read_text()
+            .replace("@N", self.length)
+            .replace("@Q", self.count)
+            .replace("@PREFIX", self.end.cpp())
+            .replace("@BUDGET", self.budget.cpp())
+            .replace("@ZERO", expr(0))
+            .replace("@ONE", expr(1))
+            .replace("@TWO", expr(2))
+            .replace("@SIGN", str(self.sign))
+        )
+
+
+def infer_prefix_budgets(s, oracle, seed, log):
+    from identify import identify, valid_probe
+
+    if s.kind != "vector" or len(s.lengths) != 2 or s.output.keys() - {"type", "length", "line"}:
+        return []
+    q = s.output["length"]
+    if q not in s.lengths:
+        return []
+    (n,) = s.lengths - {q}
+    cols = columns(s, n)
+    query = columns(s, q)
+    if (
+        len(query) != 2
+        or not 1 <= len(cols) <= 6
+        or set(s.fields) != {n, q, *(c.array for c in (*cols, *query))}
+    ):
+        return []
+    if any(s.fields[c.array].keys() - {"type", "length", "element"} for c in (*cols, *query)) or any(
+        t["kind"] not in ("sum", "bound") for t in s.domain.constraints
+    ):
+        return []
+    end, budget = sorted(query, key=lambda c: -c.minimum)
+    if not (
+        end.minimum == 1
+        and budget.minimum == 0
+        and {"kind": "bound", "left": ref(end).replace("$i", "*"), "right": n} in s.domain.constraints
+        and {
+            "kind": "bound",
+            "left": ref(budget).replace("$i", "*"),
+            "right": ref(end).replace("$i", "*"),
+            "coeff": [0, 2, 0, 1],
+        }
+        in s.domain.constraints
+    ):
+        return []
+    a, b = s.small_bounds(n)
+    l, r = s.small_bounds(q)
+    if a != 1 or l > 3 or not 3 <= r <= 256 or not 3 <= b <= 32:
+        return []
+    ranges = [s.small_bounds(ref(c)) for c in cols]
+    low, high = zip(*ranges)
+
+    def point(values, queries):
+        return {
+            n: len(values),
+            q: len(queries),
+            **make_rows(cols, values),
+            **make_rows((end, budget), queries),
+        }
+
+    # At length one, fixing the budget isolates each term of the kernel.
+    rows = [list(low)]
+    for i, (x, y) in enumerate(ranges):
+        if x == y:
+            return []
+        v = list(low)
+        v[i] += 1
+        rows.append(v)
+    rows.extend([list(high), [x + (y - x) // 2 for x, y in ranges]])
+    systems = [[], [], []]
+    for row in rows:
+        test = point([row], [(1, 0), (1, 1), (1, 2)])
+        if not valid_probe(s, test):
+            return []
+        for eq, z in zip(systems, oracle.ask(test), strict=True):
+            eq.append(((1, *row), z))
+    coeff = tuple(fit_integer(eq, unique=True) for eq in systems)
+    if not all(coeff):
+        return []
+
+    def probes():
+        rng = Random(seed)
+        for i in range(30):
+            size = rng.randint(2, b)
+            values = [[rng.randint(x, y) for x, y in ranges] for _ in range(size)]
+            queries = []
+            for _ in range(r):
+                d = rng.randint(1, size)
+                queries.append((d, rng.randint(0, 2 * d)))
+            test = point(values, queries)
+            if valid_probe(s, test):
+                yield test
+
+    models = [PrefixBudgets(n, q, cols, end, budget, coeff, k) for k in (1, -1)]
+    return identify(s, oracle, models, probes(), log)

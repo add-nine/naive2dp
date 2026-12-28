@@ -1,0 +1,62 @@
+Answer solve(const Input& x){
+    const int n=x.@ORDER.size(),m=x.@WORD.size();
+    vector<int> levels[2];
+    for(int i=0;i<m;++i)levels[x.@WORD[@INDEX]==@DIGIT].push_back(i+1);
+    @PAD
+    // 位置も値も隣り合う二つの区間を、昇順か降順のブロックにまとめる。
+    struct Node{int lo,hi,sign,left,right,parent=-1;};
+    vector<Node> tree;
+    tree.reserve(2*n);
+    vector<int> stack;
+    for(int v:x.@ORDER){
+        stack.push_back(tree.size());
+        tree.push_back({v,v,-1,-1,-1});
+        while(stack.size()>=2){
+            int i=stack[stack.size()-2],j=stack.back();
+            auto &a=tree[i],&b=tree[j];
+            if(a.hi+1!=b.lo && b.hi+1!=a.lo)break;
+            a.parent=b.parent=tree.size();
+            stack.pop_back();
+            stack.back()=tree.size();
+            tree.push_back({min(a.lo,b.lo),max(a.hi,b.hi),a.lo>b.lo,i,j});
+        }
+    }
+    if(stack.size()!=1)return false;
+    vector<int> height(tree.size());
+    vector<pair<int,int>> digits;
+    for(int i=0;i<int(tree.size());++i){
+        const auto& node=tree[i];
+        int sign=node.sign;
+        if(sign<0 || (node.parent>=0 && tree[node.parent].sign==sign))continue;
+        // 同じ向きの結合を平らにし、子を順に置ける最も低い段を求める。
+        const auto& a=levels[sign];
+        stack={i};
+        digits.clear();
+        int last=-1;
+        while(!stack.empty()){
+            int u=stack.back();stack.pop_back();
+            if(tree[u].sign==sign){
+                stack.push_back(tree[u].right);
+                stack.push_back(tree[u].left);
+                continue;
+            }
+            int h=upper_bound(a.begin(),a.end(),height[u])-a.begin();
+            if(last>=0){
+                // 前後の子の幅に合わせて開始位置を切り上げる。非零の桁だけを持つ。
+                int k=max(h,last);
+                while(!digits.empty() && digits.back().first<k)digits.pop_back();
+                while(!digits.empty() && digits.back()==pair{k,@RADIX-1}){
+                    digits.pop_back();
+                    ++k;
+                }
+                if(!digits.empty()&&digits.back().first==k)++digits.back().second;
+                else digits.emplace_back(k,1);
+            }
+            last=h;
+        }
+        int rank=digits.front().first;
+        if(rank>=int(a.size()))return false;
+        height[i]=a[rank];
+    }
+    return true;
+}

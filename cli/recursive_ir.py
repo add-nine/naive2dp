@@ -31,9 +31,9 @@ class Lambda:
     history: str = ""
 
 
-def extract(schema, source):
+def extract(schema, source, *, offsets=False):
     check("&&" in source and len(source) <= 1 << 18 and "\\\n" not in source)
-    check(not (schema.domain.cases or schema.witness or schema.shifted))
+    check(not (schema.domain.cases or schema.witness or (schema.shifted and not offsets)))
     tokens = [t for t in LEX.findall(source) if not t.startswith(("//", "/*"))]
     check(len(tokens) < 4096 and not any(t.startswith("n2_") for t in tokens))
     stream = " ".join(tokens)
@@ -367,6 +367,10 @@ def render(body, indices, memo):
                 yield f"for(int {args[0]}=0; {args[0]} < {cpp(args[1])}; ++{args[0]}) {{"
             elif op == "loop_after":
                 yield f"for(int {args[0]}={args[2]}+1;{args[0]}<{cpp(args[1])};++{args[0]}){{"
+            elif op == "join":
+                names, col, keys, _ = args
+                yield f"for(int n2_id=n2_find({', '.join(keys)});n2_id>=0;n2_id=n2_link[n2_id]){{"
+                yield f"const auto& [{', '.join(names)}]={col}[n2_id];"
             elif op == "bucket":
                 yield f"for (int {args[0]} : n2_adj[{args[1]}]) {{"
             elif op == "each":
@@ -399,3 +403,51 @@ def analyze(schema, source):
         return layout(Equations(schema, f))
     except (Unsupported, RecursionError):
         return None
+
+
+def memo_map(f):
+    """Elide an exact argument-keyed memo; leave all other captures for the caller to validate."""
+    types = " , ".join(t for t, _ in f.params)
+    args = " , ".join(name for _, name in f.params)
+    m = re.search(rf"\bmap < (tuple|pair) < {types} > , {f.result} > ({NAME}) ;$", f.prefix)
+    if not m:
+        return f, None
+    kind, table = m.groups()
+    check(kind == "tuple" or len(f.params) == 2)
+    bind = re.search(rf"auto ({NAME}) = {kind} \( {args} \) ;", f.body)
+    key = bind[1] if bind else "{ " + args + " }"
+    method = "contains" if f"{table} . contains ( {key} )" in f.body else "count"
+    hit = f"if ( {table} . {method} ( {key} ) ) return {table} [ {key} ] ;"
+    store = f"return {table} [ {key} ] = "
+    check(f.body.count(hit) == 1 and f.body.count(store) >= 1 and f.body.index(store) > f.body.index(hit))
+    body = f.body
+    if bind:
+        check(f.body.index(hit) == bind.end() + 1)
+        body = body.replace(bind[0], "")
+    body = body.replace(hit, "").replace(store, "return ")
+    prefix = f.prefix[: m.start()].strip()
+    for name in (table, key) if bind else (table,):
+        check(not any(re.search(rf"\b{name}\b", t) for t in (body, prefix, f.tail)))
+    return replace(f, prefix=prefix, body=body.strip()), f"{table}.{method}({key.replace(' ', '')})"
+
+
+def unpack_memo(f):
+    clean, condition = memo_map(f)
+    check(condition and not clean.prefix)
+    return condition, clean.body
+
+
+def without_memo(schema, source):
+    """Return a pure candidate for the expression reader, never code to execute."""
+    f = extract(schema, source)
+    _, body = unpack_memo(f)
+    params = ", ".join(t + " " + v for t, v in f.params)
+    return (
+        (
+            f"Answer {schema.function}(const Input& {f.input}){{"
+            f"auto {f.name}=[&](auto&& {f.self_name}, {params}) -> {f.result} {{{body}}};"
+            f"{f.tail}}}"
+        )
+        .replace(" . ", ".")
+        .replace(" :: ", "::")
+    )

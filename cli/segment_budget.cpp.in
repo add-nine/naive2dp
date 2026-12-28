@@ -1,0 +1,65 @@
+Answer solve(const Input& x){
+    using Job=pair<long long,long long>;
+    long long limit=x.$budget;
+    vector<Job> jobs;
+    long long fixed=0;
+    // 倍率 1 の項は各区間の最後にまとめられ、分割にかかわらず同じ費用になる。
+    for(const auto& p:x.$rows){
+        long long a=$scale*1LL*p.$factor+($shift),b=p.$price;
+        if(a==1)fixed+=b;
+        else jobs.emplace_back(a,b);
+    }
+    limit-=fixed;
+    int n=jobs.size();
+    int groups=1;
+    long long value=fixed;
+    if(!n)return {$result};
+    // 隣り合う二項を交換したときの差から、合成する順序を決める。
+    auto precedes=[](Job p,Job q){
+        return (p.first-1)*q.second>(q.first-1)*p.second;
+    };
+    // 各倍率は 2 以上なので、予算に収まる区間だけを右端ごとに記録する。
+    vector<vector<int>> cost(n);
+    vector<Job> order;
+    for(int r=0;r<n;++r){
+        order.clear();
+        for(int l=r;l>=0;--l){
+            order.insert(lower_bound(order.begin(),order.end(),jobs[l],precedes),jobs[l]);
+            long long y=0;
+            for(auto [a,b]:order){
+                y=a*y+b;
+                if(y>limit)break;
+            }
+            if(y>limit)break;
+            cost[r].push_back(y);
+        }
+    }
+    // 区間ごとに同じ料金を加え、同額なら区間数が少ない方を選ぶ。
+    vector<long long> dp(n+1);
+    vector<int> count(n+1);
+    auto calc=[&](long long fee){
+        for(int r=0;r<n;++r){
+            long long best=LLONG_MAX;
+            int d=0,j=r;
+            for(int v:cost[r]){
+                long long y=dp[j]+v;
+                if(y<best||(y==best&&count[j]<d))best=y,d=count[j];
+                --j;
+            }
+            dp[r+1]=best+fee;
+            count[r+1]=d+1;
+        }
+        return dp[n]-fee*count[n];
+    };
+    // 区間数ごとの最小費用は凸なので、境界の料金から同額の解も復元できる。
+    long long lo=0,hi=limit+1;
+    while(hi-lo>1){
+        long long mid=(hi+lo)/2;
+        if(calc(mid)<=limit)lo=mid;
+        else hi=mid;
+    }
+    calc(hi);
+    groups=max<long long>(count[n],(dp[n]-limit+hi-1)/hi);
+    value+=dp[n]-hi*groups;
+    return {$result};
+}

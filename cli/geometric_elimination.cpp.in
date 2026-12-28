@@ -1,0 +1,62 @@
+#include <atcoder/modint>
+using Mint=atcoder::static_modint<@MOD>;
+Answer solve(const Input& x){
+    int n=x.@SIZE;
+    vector<Mint> power(n+1,1),sum(n+1),inv(n+1),weight(n);
+    Mint total=0;
+    for(int i=0;i<n;++i){
+        power[i+1]=power[i]*@RATIO;
+        sum[i+1]=sum[i]+power[i];
+        inv[i+1]=Mint(i+1).inv();
+        weight[i]=Mint(x.@FIELD[i]).pow(@EXP);
+        total+=weight[i];
+    }
+    Mint scale=1;
+    for(int j=2;j<=n;++j)scale*=Mint(j-1)/(total*sum[j]);
+    Answer ans(n);
+    // 残る位置を固定し、その次の位置から順に出発点を処理する。
+    for(int last=0;last<n;++last){
+        vector<Mint> dp(n*n),term(n*n),next(n*n);
+        dp[(n-1)*n]=1;
+        for(int i=0;i<n;++i){
+            int u=n-1-i;
+            int start=(last+n+@DIR*(i+1))%n;
+            // a は未処理側、b は処理済み側の残存数。固定した一点は含めない。
+            // 同じ出発点の操作を r 回行う寄与に 1/r! を掛けて足す。
+            term=dp;
+            for(int r=1;r<n;++r){
+                Mint factor=weight[start]*inv[r];
+                for(int a=0;a<=u;++a)for(int b=0;b<=i;++b){
+                    int k=a*n+b;
+                    Mint v=term[k]*factor;
+                    term[k]=0;
+                    if(a){
+                        Mint w=v*sum[a];
+                        term[k-n]+=w;
+                        dp[k-n]+=w;
+                    }
+                    if(b){
+                        Mint w=v*power[a+1]*sum[b];
+                        term[k-1]+=w;
+                        dp[k-1]+=w;
+                    }
+                }
+            }
+            if(!u)break;
+            // 次の位置が残っていた場合だけ、未処理側から処理済み側に移す。
+            fill(next.begin(),next.end(),0);
+            Mint div=sum[u].inv();
+            for(int a=0;a<=u;++a){
+                Mint live=power[u-a]*sum[a]*div;
+                for(int b=0;b<=i;++b){
+                    int k=a*n+b;
+                    if(a<u)next[k]+=dp[k]*(1-live);
+                    if(a)next[k-n+1]+=dp[k]*live;
+                }
+            }
+            dp.swap(next);
+        }
+        ans[last]=(dp[0]*scale).val();
+    }
+    return ans;
+}

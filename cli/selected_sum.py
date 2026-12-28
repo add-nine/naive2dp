@@ -1,10 +1,11 @@
-"""Compile two projections of the joint polynomial in selection count and sum."""
+"""Compile projections of the joint polynomial in selection count and sum."""
 
 from dataclasses import asdict, dataclass
 from math import isqrt
 
 from indexed import Plan
 from linear_fit import linear_cpp
+from series_product import convolution_plan, prime, product_tree
 
 
 @dataclass(frozen=True)
@@ -190,8 +191,24 @@ class Section:
         return (
             start
             + f"""
+            {grouped_factors()}
+            // 個数に関する周期的な重みを、t のべきの線形結合に分解する。
+            const pair<Mint,Mint> terms[]={{{terms}}};
+            for(auto [t,c]:terms){{
+                // 値 v を 1 個選ぶ項は t*z^v。積の m 次を超える項は捨てる。
+                {selection_product()}
+                auto poly=product(product,0,groups.size());
+                if(ssize(poly)>m)ans+=c*poly[m];
+            }}
+            return ans.val();
+        }}"""
+        )
+
+
+def grouped_factors(limit="a.size()"):
+    return f"""
             // 同じ値をまとめ、そこから j 個選ぶ場合の二項係数を準備する。
-            const int n=a.size();
+            const int n={limit};
             map<int,int> freq;
             for(auto v:a)if(v<=m)++freq[v];
             if(freq.empty())return 0;
@@ -200,30 +217,144 @@ class Section:
             for(int i=1;i<=n;++i)fact[i]=fact[i-1]*i;
             inv[n]=fact[n].inv();
             for(int i=n;i>0;--i)inv[i-1]=inv[i]*i;
-            // 個数に関する周期的な重みを、t のべきの線形結合に分解する。
-            const pair<Mint,Mint> terms[]={{{terms}}};
-            for(auto [t,c]:terms){{
-                // 値 v を 1 個選ぶ項は t*z^v。積の m 次を超える項は捨てる。
-                auto product=[&](auto&& self,int l,int r)->vector<Mint>{{
-                    if(l+1==r){{
-                        auto [v,count]=groups[l];
-                        int end=min(count,m/v);
-                        vector<Mint> poly(v*end+1);
-                        Mint power=1;
-                        for(int j=0;j<=end;++j){{
-                            poly[v*j]=fact[count]*inv[j]*inv[count-j]*power;
-                            power*=t;
-                        }}
-                        return poly;
-                    }}
-                    int mid=(l+r)/2;
-                    auto poly=atcoder::convolution(self(self,l,mid),self(self,mid,r));
-                    if(ssize(poly)>m+1)poly.resize(m+1);
-                    return poly;
-                }};
-                auto poly=product(product,0,groups.size());
-                if(ssize(poly)>m)ans+=c*poly[m];
-            }}
-            return ans.val();
-        }}"""
+    """
+
+
+def selection_product():
+    leaf = """auto [v,count]=groups[l];
+        int end=min(count,m/v);
+        vector<Mint> f(v*end+1);
+        Mint power=1;
+        for(int j=0;j<=end;++j){
+            f[v*j]=fact[count]*inv[j]*inv[count-j]*power;
+            power*=t;
+        }"""
+    return product_tree(leaf, "m")
+
+
+@dataclass(frozen=True)
+class Moment:
+    key: str
+    modulus: int
+    scale: int
+    ratio: int
+    inner: int
+    outer: int
+
+    def describe(self):
+        return {"topology": "subsequence", "operator": "sum moment", **asdict(self)}
+
+    def evaluate(self, x):
+        a = x[self.key]
+        mod = self.modulus
+        # Keep separate cardinalities here; only the fast executor
+        # contracts the cardinality axis before multiplying factors.
+        dp = {(0, 0): 1}
+        for v in a:
+            for (j, k), c in list(dp.items()):
+                dp[j + 1, k + v] = (dp.get((j + 1, k + v), 0) + c) % mod
+        return (
+            self.scale
+            * pow(sum(a), self.outer, mod)
+            * sum(c * pow(self.ratio, j - 1, mod) * pow(k, self.inner, mod) for (j, k), c in dp.items() if j)
+            % mod
         )
+
+    def plans(self, s):
+        n = s.fields[s.fields[self.key]["length"]]["max"]
+        rule = s.domain.constraints[0]
+        degree = s.fields[rule["target"]]["max"] if "target" in rule else rule["max"]
+        # Distinct positive values have sum at least 1+...+groups.
+        groups = min(n, (isqrt(8 * degree + 1) - 1) // 2)
+        if n >= self.modulus or degree >= self.modulus:
+            return
+        yield from convolution_plan(
+            "selection-moment",
+            self.modulus,
+            groups,
+            degree,
+            degree + groups,
+            18 * degree + n * (groups.bit_length() + 8),
+            s.input_bytes(),
+        )
+
+    def cpp(self, plan):
+        def power(var, exponent):
+            term = f"Mint({var})" if exponent >= 0 else f"Mint({var}).inv()"
+            return (
+                "Mint(1)"
+                if exponent == 0
+                else term
+                if abs(exponent) == 1
+                else term + f".pow({abs(exponent)})"
+            )
+
+        factor = self.scale * pow(self.ratio, -1, self.modulus) % self.modulus
+        # Batch inverses via (i-1)! / i!, with a table long enough
+        # for the sum rather than merely the number of items.
+        inner = power("j", self.inner)
+        if self.inner < 0:
+            inner = inner.replace("Mint(j).inv()", "(fact[j-1]*inv[j])")
+        return f"""#include <atcoder/convolution>
+        Answer solve(const Input& x){{
+            using Mint=atcoder::static_modint<{self.modulus}>;
+            const auto& a=x.{self.key};
+            const int m=accumulate(a.begin(),a.end(),0);
+            {grouped_factors("m" if self.inner < 0 else "a.size()")}
+            // 選んだ個数を t の指数に、和を多項式の次数に対応させる。
+            const Mint t={self.ratio};
+            {selection_product()}
+            auto poly=product(product,0,groups.size());
+            Mint ans=0;
+            for(int j=1;j<=m;++j)ans+=poly[j]*{inner};
+            return (ans*{factor}*{power("m", self.outer)}).val();
+        }}"""
+
+
+def infer_moments(s, oracle, seed, log):
+    from identify import identify
+    from state_summary import samples
+
+    shape = s.integer_sequence(1, constraints=("column_sum", "column_cap"))
+    if not shape or len(s.domain.constraints) != 1:
+        return []
+    n, key, params = shape
+    rule = s.domain.constraints[0]
+    target = rule.get("target")
+    if (
+        params != ((target,) if target else ())
+        or rule["members"] != [""]
+        or s.fields[n]["min"] != 1
+        or s.fields[key]["element"]["min"] != 1
+    ):
+        return []
+    mod = s.output["modulus"]
+    cap = s.fields[target]["max"] if target else rule["max"]
+    if not (7 <= cap < mod and prime(mod) and 3 <= s.small_bounds(n)[1] <= 32 and cap <= 2**22):
+        return []
+
+    def point(values):
+        return {key: list(values), n: len(values), **({target: sum(values)} if target else {})}
+
+    inputs = [point([k]) for k in range(1, 7)] + [point([1, 1]), point([1, 2]), point([2, 2])]
+    if not all(s.within_small(x) and s.domain.legal(x) for x in inputs):
+        return []
+    first = [0] + [oracle.ask(x) for x in inputs[:6]]
+    if not first[1]:
+        return []
+    # Normalize by total mass. Subtract the two singleton effects to
+    # expose a second-order interaction, then compare equal sums.
+    models = []
+    for outer in range(-2, 3):
+        single = [0] + [first[k] * pow(k, -outer, mod) % mod for k in range(1, 7)]
+        for inner in range(-2, 3):
+            if any(single[k] != single[1] * pow(k, inner, mod) % mod for k in range(2, 7)):
+                continue
+            ratios = set()
+            for x in inputs[6:]:
+                a, b = x[key]
+                mixed = oracle.ask(x) * pow(a + b, -outer, mod) - single[a] - single[b]
+                ratios.add(mixed * pow(single[a + b], -1, mod) % mod)
+            if len(ratios) == 1 and 0 not in ratios:
+                models.append(Moment(key, mod, single[1], ratios.pop(), inner, outer))
+    return identify(s, oracle, models, samples(s, seed), log)

@@ -1,0 +1,98 @@
+#include <atcoder/dsu>
+Answer solve(const Input& x){
+    constexpr int base=@BASE;
+    const auto& a=x.@FIELD;
+    const int n=a.size();
+    auto [min_it,max_it]=minmax_element(a.begin(),a.end());
+    int offset=*min_it,span=*max_it-offset;
+    int width=1;
+    while(width<=span+bit_width((unsigned)n))width*=2;
+    // 累積和を下の桁から管理し、変化した桁とその時刻だけを記録する。
+    vector<vector<int>> times(width);
+    vector<int> digit(width),last(n+1);
+    vector<pair<int,int>> events{{0,0}};
+    for(int i=1;i<=n;++i){
+        int j=a[i-1]-offset;
+        do{
+            digit[j]=(digit[j]+1)%base;
+            times[j].push_back(i);
+            events.emplace_back(j,digit[j]);
+        }while(!digit[j++]);
+        last[i]=events.size()-1;
+    }
+    // 隣り合う桁の組に辞書順の番号を付ける。二つの番号が一致するのは全ての桁が一致するときだけ。
+    using Pair=array<int,2>;
+    vector<vector<Pair>> levels;
+    int size=events.size(),classes=base;
+    for(int w=width;w>1;w/=2){
+        vector<int> state(w),order(size),work(size);
+        vector<Pair> value(size);
+        for(int i=0;i<size;++i){
+            auto [j,r]=events[i];
+            state[j]=r;
+            value[i]={state[j&~1],state[j|1]};
+            order[i]=i;
+        }
+        for(int side:{1,0}){
+            vector<int> pos(classes+1);
+            for(auto row:value)++pos[row[side]+1];
+            partial_sum(pos.begin(),pos.end(),pos.begin());
+            for(int i:order)work[pos[value[i][side]]++]=i;
+            order.swap(work);
+        }
+        auto& rows=levels.emplace_back();
+        rows.reserve(size);
+        for(int i:order){
+            if(rows.empty()||value[i]!=rows.back())rows.push_back(value[i]);
+            events[i]={events[i].first/2,int(rows.size())-1};
+        }
+        classes=rows.size();
+    }
+    // 下位の桁から比較して累積和を並べ、隣り合う二つが最初に異なる桁を調べる。
+    vector<int> order(n+1);
+    iota(order.begin(),order.end(),0);
+    auto rank=[&](int t){return events[last[t]].second;};
+    sort(order.begin(),order.end(),[&](int u,int v){return rank(u)<rank(v);});
+    vector<vector<Pair>> join(width);
+    for(int i=1;i<=n;++i){
+        int u=rank(order[i-1]),v=rank(order[i]),k=0;
+        for(int j=int(levels.size())-1;j>=0;--j){
+            auto& rows=levels[j];
+            int side=rows[u][0]==rows[v][0];
+            k+=side<<j;
+            u=rows[u][side];
+            v=rows[v][side];
+        }
+        join[k].push_back({order[i-1],order[i]});
+    }
+    levels.clear();
+    // 下位 k 桁が等しい時刻をまとめる。差が基数の k 乗なら時刻順でも隣り合う。
+    atcoder::dsu groups(n+1);
+    vector<set<int>> members(n+1);
+    for(int i=0;i<=n;++i)members[i].insert(i);
+    set<int> larger{n+1};
+    long long ans=0;
+    for(int k=width-1;k>=0;--k){
+        auto& changed=times[k];
+        // より上の桁への直接の加算がなく、k 桁目の更新が 1 回だけか確かめる。
+        auto check=[&](int l,int r){
+            if(*larger.upper_bound(l)<=r)return;
+            auto t=upper_bound(changed.begin(),changed.end(),l);
+            if(t!=changed.end()&&*t<=r&&(t+1==changed.end()||t[1]>r))++ans;
+        };
+        for(auto [i,j]:join[k]){
+            int u=groups.leader(i),v=groups.leader(j);
+            if(members[u].size()<members[v].size())swap(u,v);
+            for(int pos:members[v]){
+                auto it=members[u].lower_bound(pos);
+                if(it!=members[u].end())check(pos,*it);
+                if(it!=members[u].begin())check(*prev(it),pos);
+            }
+            members[u].merge(members[v]);
+            int root=groups.merge(u,v);
+            if(root!=u)members[u].swap(members[v]);
+        }
+        for(int pos:changed)if(a[pos-1]-offset==k)larger.insert(pos);
+    }
+    return ans;
+}

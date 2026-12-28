@@ -69,6 +69,14 @@ class Plan:
         return self.operations <= args.max_operations and self.peak_bytes <= args.memory
 
 
+def weight_cap(schema, n, col):
+    upper = schema.fields[n]["max"] * col.maximum
+    for rule in schema.domain.constraints:
+        if rule["kind"] == "column_cap" and rule["array"] == col.array and col.attr in rule["members"]:
+            upper = min(upper, rule["max"])
+    return upper
+
+
 @dataclass(frozen=True)
 class Scan:
     length: str
@@ -94,6 +102,13 @@ class Scan:
     def evaluate(self, obj):
         # Reference semantics: fresh destinations, explicit absence, no in-place update.
         if not self.bound:
+            if self.readout in ("absolute", "signed"):
+                # Include -v, 0 and +v. Symmetry pairs the two signs.
+                sums = {0}
+                for i in range(obj[self.length]):
+                    v = self.weight.value(obj, i)
+                    sums = sums | {t + v for t in sums} | {t - v for t in sums}
+                return len(sums) if self.readout == "signed" else (len(sums) + 1) // 2
             if obj[self.length] <= 16:
                 sums = {0}
                 for i in range(obj[self.length]):
@@ -141,12 +156,35 @@ class Scan:
 
     def plans(self, schema):
         n = schema.fields[self.length]["max"]
-        w = schema.fields[self.bound]["max"] if self.bound else n * self.weight.maximum
+        copies = 2 if self.readout in ("absolute", "signed") else 1
+        w = (
+            schema.fields[self.bound]["max"]
+            if self.bound
+            else copies * weight_cap(schema, self.length, self.weight)
+        )
         if self.algebra == Algebra.COUNT and not self.modulus and n > (30 if schema.kind == "int" else 62):
             return
         score = self.reward.maximum if self.reward else max(self.costs)
         if n * score > (2**31 - 1 if schema.kind == "int" else 2**63 - 1):
             return
+        dominance = getattr(schema.domain, "dominance", None)
+        if (
+            dominance
+            and self.bound
+            and not self.vector
+            and self.move == Move.SHIFT
+            and self.weight.array == dominance.key
+            and self.weight.attr == dominance.member
+        ):
+            total = schema.domain.total.get(self.length, n * (schema.domain.cases or {}).get("max", 1))
+            yield Plan(
+                "dominating-bits",
+                "O(N)",
+                total * 24,
+                16,
+                65536 + schema.input_bytes(),
+                assumptions=("each weight strictly dominates all earlier weights together",),
+            )
         if (
             self.reward
             and self.readout == "prefix"
@@ -168,6 +206,21 @@ class Scan:
             and not self.vector
         ):
             words = (w + 64) // 64
+            if not self.bound and (copies > 1 or w < n * self.weight.maximum):
+                from math import isqrt
+
+                # Keep one or two copies at every weight, carrying pairs
+                # upwards. The first j retained items weigh >= j^2/4.
+                items = min(copies * n, isqrt(4 * w))
+                yield Plan(
+                    "bitset-groups",
+                    "O(N+S+min(N,sqrt(S)) ceil(S/64))",
+                    n + 4 * w + (items + 1) * words,
+                    words + w + 1,
+                    8 * words + 4 * (w + 1) + schema.input_bytes() + 65536,
+                    "uint64",
+                )
+                return
             yield Plan(
                 "bitset", "O(N ceil((W+1)/64))", (n + (not self.bound)) * words, words, words * 8, "uint64"
             )
@@ -211,6 +264,10 @@ class Scan:
         w = "x." + self.bound if self.bound else f"n * {self.weight.maximum}"
         weight = self.weight.cpp()
         reward = self.reward.cpp() if self.reward else f"{self.costs[1]}LL"
+        if plan.schedule == "dominating-bits":
+            from superincreasing import render
+
+            return render(self)
         if plan.schedule == "subset-halves":
             from choices import ref
             from projection import Projected
@@ -220,6 +277,38 @@ class Scan:
             layout = Layout(self.length, (self.weight,), (self.bound,))
             return Projected(layout, (axis,), Objective(self.algebra, self.reward)).cpp_halves(prefix=True)
         head = f"Answer solve(const Input& x) {{ const int n = {n}, limit = {w};\n"
+        if plan.schedule == "bitset-groups":
+            copies = 2 if self.readout in ("absolute", "signed") else 1
+            ans = {"support": "ans", "positive": "ans-1", "absolute": "(ans+1)/2", "signed": "ans"}[
+                self.readout
+            ]
+            return f"""
+            Answer solve(const Input& x){{
+                int n={n},limit=0;
+                for(int i=0;i<n;++i)limit+={copies}*{weight};
+                vector<int> count(limit+1);
+                for(int i=0;i<n;++i)count[{weight}]+={copies};
+                // 同じ重みを 1 個か 2 個残し、残りを 2 個ずつまとめても作れる和は変わらない。
+                vector<unsigned long long> bits(limit/64+1);
+                bits[0]=1;
+                int end=0;
+                for(int w=1;w<=limit;++w)if(count[w]){{
+                    int carry=(count[w]-1)/2;
+                    if(carry)count[2*w]+=carry;
+                    for(int left=count[w]-2*carry;left>0;--left){{
+                        end+=w;
+                        int a=w/64,b=w%64;
+                        for(int j=end/64;j>=a;--j){{
+                            auto added=bits[j-a]<<b;
+                            if(b&&j>a)added|=bits[j-a-1]>>(64-b);
+                            bits[j]|=added;
+                        }}
+                    }}
+                }}
+                long long ans=0;
+                for(auto row:bits)ans+=popcount(row);
+                return {ans};
+            }}"""
         if plan.schedule == "bitset":
             result = "return (bits[limit/64] >> (limit%64)) & 1;"
             if not self.bound:
@@ -353,9 +442,19 @@ def grammar(schema):
         if set(schema.fields) == {n, *(c.array for c in cols)}:
             for col in cols:
                 # With no explicit cutoff the full sum bounds every reachable bit.
-                if col.minimum >= 0 and schema.fields[n]["max"] * col.maximum < 2**31 - 1:
+                if col.minimum >= 0 and weight_cap(schema, n, col) < 2**31 - 1:
                     for read in ("support", "positive"):
                         yield Scan(n, "", col, Algebra.REACH, read)
+                    if (
+                        schema.small_bounds(n)[1] <= 10
+                        and 2 * weight_cap(schema, n, col) < 2**31 - 1
+                        and any(
+                            r["kind"] == "column_cap" and r["array"] == col.array
+                            for r in schema.domain.constraints
+                        )
+                    ):
+                        for read in ("absolute", "signed"):
+                            yield Scan(n, "", col, Algebra.REACH, read)
     for n, bound, cols in layouts(schema):
         many = schema.kind == "vector"
         reads = ["point"] if many else ["point", "prefix"]

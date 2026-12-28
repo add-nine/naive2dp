@@ -1,0 +1,40 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x) {
+    $common
+    // 係数の添字を上位桁と下位桁に分ける。各表の累積和で最初の値を求める。
+    int block=1;
+    while(1LL*block*block*$mod<=n)block*=$mod;
+    auto low=kernel(d%block),high=kernel(d/block);
+    low.resize(block);
+    auto sums=[](const vector<Mint>& f){
+        vector<Mint> a(f.size()+1);
+        partial_sum(f.begin(),f.end(),a.begin()+1);
+        return a;
+    };
+    auto l=sums(low),h=sums(high);
+    auto sum=[&](int r){
+        if(r>d)return h.back()*l.back();
+        return h[r/block]*l.back()+high[r/block]*l[r%block];
+    };
+    // 隣り合う出力の差には、入力値の変わる境界だけが寄与する。
+    Answer ans(k);
+    Mint now=offset,prev=0;
+    int pos=0;
+    for(auto row:x.$rows){
+        Mint v=row.$label;
+        now+=v*(sum(pos+row.$count)-sum(pos));
+        int end=min(d+1,pos);
+        for(int j=max(0,pos-k+1);j<end;){
+            int base=j/block*block;
+            int stop=min<long long>(end,1LL*base+block);
+            long long scale=((v-prev)*high[j/block]).val();
+            for(;j<stop;++j)ans[pos-j]+=scale*low[j-base].val();
+        }
+        pos+=row.$count;
+        prev=v;
+    }
+    ans[0]=now.val();
+    for(int i=1;i<k;++i)ans[i]=(now+=ans[i]).val();
+    return ans;
+}

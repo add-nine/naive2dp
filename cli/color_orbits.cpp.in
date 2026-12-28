@@ -1,0 +1,81 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$mod>;
+    constexpr int stay=$idle, row=$within, same=$aligned, cross=$other;
+    int n=x.${first}.size();
+    // 各列の上下が共に選ばれる列数 a と、上だけ選ばれる列数 b を添字にする。
+    vector<int> offset(n/2+2);
+    for(int a=0;a<=n/2;++a)offset[a+1]=offset[a]+n-2*a+1;
+    int size=offset.back();
+    auto index=[&](int a,int b){return offset[a]+b;};
+    struct Edge{int to,weight;};
+    vector<vector<Edge>> edges(size);
+    int count=stay+1LL*row*n*(n-1)/2+same*n+cross*n*(n-1);
+    for(int a=0;a<=n/2;++a)for(int b=0;b+2*a<=n;++b){
+        int c=n-2*a-b, rest=count;
+        auto& out=edges[index(a,b)];
+        auto add=[&](int u,int v,int w){
+            if(w)out.push_back({index(u,v),w});
+            rest-=w;
+        };
+        // 交換する位置を列の種類で分け、状態を変えない交換も数える。
+        add(a-1,b+1,row*a*a);
+        add(a+1,b-1,row*b*c);
+        add(a,b-1,(same+2*cross*a)*b);
+        add(a,b+1,(same+2*cross*a)*c);
+        if constexpr(cross){
+            add(a-1,b,cross*a*a);
+            add(a-1,b+2,cross*a*a);
+            add(a+1,b-2,cross*b*(b-1));
+            add(a+1,b,cross*c*(c-1));
+        }
+        if(rest)out.push_back({index(a,b),rest});
+    }
+    // 上段だけを選んだ状態へ戻る交換列を数える。
+    vector<unsigned> dp(size),next(size);
+    dp[index(0,n)]=1;
+    for(int t=0;t<x.$steps;++t){
+        for(int i=0;i<size;++i){
+            unsigned long long sum=0;
+            for(auto [j,w]:edges[i])sum+=1ULL*dp[j]*w;
+            next[i]=sum%Mint::mod();
+        }
+        dp.swap(next);
+    }
+    // 同じ値のうち一方を選ぶ条件を、二つの順列の対応が作る閉路ごとに処理する。
+    vector<int> order(n);
+    int base=*min_element(x.${first}.begin(),x.${first}.end());
+    for(int i=0;i<n;++i)order[x.${first}[i]-base]=i;
+    vector<int> link(n);
+    for(int i=0;i<n;++i)link[i]=order[x.${second}[i]-base];
+    vector<bool> seen(n);
+    vector<Mint> cur(size),prev(size),temp(size);
+    cur[0]=1;
+    int used=0;
+    for(int root=0;root<n;++root)if(!seen[root]){
+        int length=0;
+        for(int j=root;!seen[j];j=link[j])seen[j]=true,++length;
+        // 長さ d の閉路の多項式は、2 次の遷移行列の d 乗のトレース。
+        // Z[0]=2, Z[1]=1+y, Z[d]=(1+y)Z[d-1]+(x-y)Z[d-2]。
+        for(int d=1;d<=length;++d){
+            ++used;
+            for(int a=0;2*a<=used;++a)for(int b=0;2*a+b<=used;++b){
+                int i=index(a,b);
+                Mint z=2*a+b<used?cur[i]:0;
+                if(b)z+=cur[i-1];
+                if(d>=2){
+                    Mint s=a?prev[index(a-1,b)]:0;
+                    if(b&&2*a+b<used)s-=prev[i-1];
+                    z+=d==2?s+s:s;
+                }
+                temp[i]=z;
+            }
+            prev.swap(cur);
+            cur.swap(temp);
+        }
+    }
+    Mint ans=0;
+    for(int i=0;i<size;++i)ans+=cur[i]*dp[i];
+    return ans.val();
+}

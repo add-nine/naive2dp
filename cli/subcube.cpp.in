@@ -1,0 +1,155 @@
+Answer solve(const Input& x){
+    constexpr unsigned mod=@MOD@;
+    constexpr int low=@LOW@,high=@HIGH@;
+    constexpr int first[]={@L_MASKS@};
+    constexpr int second[]={@H_MASKS@};
+    constexpr int w=size(first),h=size(second);
+    // 自由な桁から、まとめて無視できる桁の集合を選ぶ。
+    // 各集合について、残す桁を下から詰めた整数を前計算する。
+    vector<array<unsigned short,w>> left(1<<low);
+    vector<array<unsigned short,h>> right(1<<high);
+    vector<int> lmask(1<<low),rmask(1<<high);
+    auto prepare=[](auto& index,auto& choice,const auto& masks){
+        for(int v=0;v<(int)index.size();++v){
+            int pos=0;
+            for(int k=0;k<(int)size(masks);++k){
+                int u=v&~masks[k];
+                if(v)index[v][k]=u?index[u&(u-1)][k] | (1<<popcount(unsigned((~masks[k])&((u&-u)-1)))):0;
+                if(!(masks[k]&~v)&&popcount(unsigned(masks[k]))>pos){
+                    pos=popcount(unsigned(masks[k]));
+                    choice[v]=k;
+                }else if(!pos&&!masks[k])choice[v]=k;
+            }
+        }
+    };
+    prepare(left,lmask,first);
+    prepare(right,rmask,second);
+    struct Table{
+        int l,r,shift;
+        unsigned volume=0;
+        vector<unsigned> value,offset;
+        vector<unsigned long long> seen;
+        // 疎な表では出現位置をビット列に記録し、立っている桁の個数を添字にする。
+        unsigned index(unsigned v)const{
+            if(seen.empty())return v;
+            unsigned long long bit=1ULL<<(v&63),bits=seen[v>>6];
+            return (bits&bit)?offset[v>>6]+popcount(bits&(bit-1)):0;
+        }
+    };
+    vector<Table> table(w*h);
+    for(int k=0;k<w*h;++k){
+        auto& t=table[k];
+        t.l=k%w;
+        t.r=k/w;
+        t.shift=low-popcount(unsigned(first[t.l]));
+    }
+    constexpr int mask=(1<<low)-1;
+    auto key=[&](const Table& t,int v){
+        return (right[v>>low][t.r]<<t.shift)|left[v&mask][t.l];
+    };
+    int n=x.@ROWS@.size();
+    struct Event{int id,base,free,point;};
+    vector<Event> events;
+    events.reserve(n);
+    for(int i=0;i<n;++i){
+        const auto& row=x.@ROWS@[@INDEX@];
+        int a=row.@FROM@,b=row.@TO@,z=row.@POINT@;
+        if(a&~b){
+            events.push_back({-1,0,0,z});
+            continue;
+        }
+        int f=a^b,id=rmask[f>>low]*w+lmask[f&mask];
+        events.push_back({id,a,f,z});
+    }
+    // 利用の少ない表は、無視する桁の少ない表にまとめる。
+    // 余分な書き込みの総数が、節約できる照会数以下になるときだけ行う。
+    vector<int> order(w*h),to(w*h),drop(w*h);
+    iota(order.begin(),order.end(),0);
+    to=order;
+    vector<long long> cost(w*h);
+    for(int k:order)drop[k]=first[k%w]|(second[k/w]<<low);
+    for(auto e:events)if(e.id>=0)cost[e.id]+=1LL<<popcount(unsigned(e.free^drop[e.id]));
+    auto bits=[](int m){return popcount(unsigned(m));};
+    ranges::sort(order,greater{},[&](int k){return bits(drop[k]);});
+    for(int k:order)if(cost[k]&&drop[k]){
+        int dest=-1;
+        for(int j:order)if(j!=k&&!(drop[j]&~drop[k])&&(cost[j]||!drop[j])){
+            if(dest<0||bits(drop[j])>bits(drop[dest])||
+               (bits(drop[j])==bits(drop[dest])&&cost[j]>cost[dest]))dest=j;
+        }
+        long long add=cost[k]<<(bits(drop[k])-bits(drop[dest]));
+        if(add-cost[k]<=n){
+            to[k]=dest;
+            cost[dest]+=add;
+            cost[k]=0;
+        }
+    }
+    for(int k:views::reverse(order)){
+        to[k]=to[to[k]];
+        table[k].volume=min<long long>(n,cost[k]);
+    }
+    for(auto& e:events)if(e.id>=0){
+        e.id=to[e.id];
+        e.base=key(table[e.id],e.base);
+        e.free=key(table[e.id],e.free);
+    }
+    vector<int> active;
+    // 書き込み先と読み出し先の少ない側だけを保存しても、両方に現れる値は失われない。
+    for(int k=0;k<w*h;++k)if(table[k].volume){
+        auto& t=table[k];
+        int m=1<<(t.shift+high-popcount(unsigned(second[t.r])));
+        active.push_back(k);
+        if(4LL*m<=4LL*t.volume+12*((m+63)/64)){
+            t.value.resize(m);
+        }else{
+            t.seen.resize((m+63)/64);
+            if(t.volume==unsigned(n))for(auto e:events){
+                int u=key(t,e.point);
+                t.seen[u>>6]|=1ULL<<(u&63);
+            }
+        }
+    }
+    for(auto e:events)if(e.id>=0){
+        auto& t=table[e.id];
+        if(t.seen.empty()||t.volume==unsigned(n))continue;
+        for(int a=e.free;;a=(a-1)&e.free){
+            int u=e.base|a;
+            t.seen[u>>6]|=1ULL<<(u&63);
+            if(!a)break;
+        }
+    }
+    for(int k:active){
+        auto& t=table[k];
+        if(t.seen.empty())continue;
+        unsigned total=1;
+        t.offset.resize(t.seen.size());
+        for(int i=0;i<(int)t.seen.size();++i){
+            t.offset[i]=total;
+            total+=popcount(t.seen[i]);
+        }
+        t.value.resize(total);
+    }
+    unsigned ans=0;
+    for(auto e:events){
+        // この位置で終わる列は、単独の一項と、条件に合う全ての列の延長からなる。
+        unsigned long long sum=1;
+        for(int k:active){
+            const auto& t=table[k];
+            sum+=t.value[t.index(key(t,e.point))];
+        }
+        unsigned add=sum%mod;
+        ans+=add;
+        if(ans>=mod)ans-=mod;
+        if(e.id<0)continue;
+        auto& t=table[e.id];
+        for(int a=e.free;;a=(a-1)&e.free){
+            unsigned u=t.index(e.base|a);
+            if(u||t.seen.empty()){
+                unsigned v=t.value[u]+add;
+                t.value[u]=v>=mod?v-mod:v;
+            }
+            if(!a)break;
+        }
+    }
+    return (ans+mod-@EXCLUDE@%mod)%mod;
+}

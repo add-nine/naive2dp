@@ -1,0 +1,51 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    const int h=x.$H,w=x.$W,n=h+w;
+    const Mint a=$A,b=$B,c=$C,d=$D;
+    vector<Mint> fact(n+2,1),inv(n+2,1),px(n+2,1),py(n+2,1),weight(n+2);
+    for(int i=1;i<=n+1;++i)fact[i]=fact[i-1]*i;
+    inv[n+1]=fact[n+1].inv();
+    for(int i=n+1;i>0;--i)inv[i-1]=inv[i]*i;
+    Mint t=a;
+    for(int i=1;i<=n+1;++i){
+        px[i]=px[i-1]*b;
+        py[i]=py[i-1]*c;
+        weight[i]=t*inv[i]*inv[i-1];
+        t*=a*d;
+    }
+    for(int i=1;i<=n+1;++i){
+        px[i]*=inv[i];
+        py[i]*=inv[i];
+    }
+    // C = axy + (bx+cy)C + dC² の係数を次数ごとに直接求める。
+    auto part=[&](int i,int j)->Mint{
+        if(i<=0||j<=0)return 0;
+        $ATOM
+    };
+    vector f(n+2,vector<Mint>(n+2));
+    if constexpr ($SEQ){
+        // F = 1/(1-C) を有理化し、一次の項から斜めの順に復元する。
+        f[0][0]=1;
+        Mint divisor=d==1?b:d-1;
+        Mint scale=divisor.inv();
+        for(int s=2;s<=n;++s){
+            for(int i=s-1;i>=1;--i){
+                int j=s-i;
+                if(d==1)
+                    f[i][j]=(part(i+1,j)-c*f[i+1][j-1]-a*f[i][j-1])*scale;
+                else
+                    f[i][j]=(d*part(i,j)-b*f[i-1][j]-c*f[i][j-1]-a*f[i-1][j-1])*scale;
+            }
+        }
+    }
+    Mint ans=$EMPTY;
+    for(int i=$ROWS?1:h;i<=h;++i){
+        for(int j=$COLS?1:w;j<=w;++j){
+            // 使う行と列を選び、両方の大きさが正の項を足す。
+            Mint ways=fact[h]*inv[i]*inv[h-i]*fact[w]*inv[j]*inv[w-j];
+            ans+=ways*($SEQ?f[i][j]:part(i,j));
+        }
+    }
+    return ans.val();
+}

@@ -1,0 +1,59 @@
+@INCLUDE@
+
+Answer solve(const Input& x) {
+    using Count = @COUNT@;
+    int n = ssize(x.@KEY@);
+    auto update = [](long long q, long long v) { return @UPDATE@; };
+
+    // 入力に沿って、途中で現れる値の範囲を求める。
+    long long lo = @INITIAL@, hi = lo;
+    for (int i = 0; i < n; ++i) {
+        long long v = x.@KEY@[@INDEX@];
+        long long a = update(lo, v), b = update(hi, v);
+        lo = min({lo, a, b});
+        hi = max({hi, a, b});
+    }
+    // 出力から状態が一つに決まる列を dp、複数の候補が残る列を shared で数える。
+    int width = hi - lo + 1;
+    vector<Count> dp(width), shared(width), group(n);
+    vector<vector<bool>> member(width);
+    dp[@INITIAL@ - lo] = 1;
+    for (int i = 0; i < n; ++i) {
+        long long v = x.@KEY@[@INDEX@];
+        auto next = dp;
+        int hidden = -1;
+        for (int j = 0; j < width; ++j) {
+            if (dp[j] == 0 && member[j].empty()) continue;
+            long long y = update(j + lo, v);
+            // 出力が変わると途中の値は y に確定し、直前の状態も一意に決まる。
+            if (y != v) next[y - lo] += dp[j] + shared[j];
+            else if (j + lo != v) hidden = j;
+        }
+
+        if (hidden >= 0) {
+            // 位置 i で初めて更新を区別できなくなる列を一つの組にする。
+            int to = v - lo;
+            auto& a = member[hidden];
+            auto& b = member[to];
+            if (a.empty()) a.resize(n);
+            if (b.empty()) b.resize(n);
+            group[i] = dp[hidden];
+            next[hidden] -= group[i];
+            a[i] = true;
+            shared[hidden] += group[i];
+
+            // 既存の組では、まだ v が候補にないときだけ追加する。
+            for (int j = 0; j <= i; ++j) {
+                if (a[j] && !b[j]) {
+                    b[j] = true;
+                    shared[to] += group[j];
+                }
+            }
+        }
+        dp.swap(next);
+    }
+    // 複数の状態に属する列は組ごとに一度だけ足す。
+    Count ans = accumulate(dp.begin(), dp.end(), Count(0));
+    ans = accumulate(group.begin(), group.end(), ans);
+    return @ANSWER@;
+}

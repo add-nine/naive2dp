@@ -1,0 +1,64 @@
+#include <atcoder/modint>
+#include <atcoder/segtree>
+
+Answer solve(const Input& x) {
+    using Mint = atcoder::static_modint<$mod>;
+    struct Affine {
+        Mint a, b;
+    };
+    auto join = [](Mint y, Mint z) -> Mint { return $c + $d * (y + z) + $e * y * z; };
+    auto unit = []() -> Mint { return $unit; };
+    auto compose = [](Affine f, Affine g) -> Affine { return {f.a * g.a, f.a * g.b + f.b}; };
+    auto identity = []() -> Affine { return {1, 0}; };
+    $traversal
+    vector<Mint> weight(x.$weights.begin(), x.$weights.end());
+    $layout
+    // 鎖の外の子の値を t とし、鎖上の子の値に作用する一次式を作る。
+    auto action = [&](int v, Mint t) -> Affine {
+        Mint w = weight[v];
+        if (heavy[v] < 0) return {0, $leaf};
+        Mint a = $offset, b = $scale;
+        return {b * ($d + $e * t), a + b * ($c + $d * t)};
+    };
+    vector<int> left(n), right(n), slot(n);
+    // 葉から初期値を計算し、同じ親の子と同じ鎖の一次式をそれぞれ連続して並べる。
+    vector<Mint> value(n), outside;
+    vector<Affine> path(n);
+    for (int i = n - 1; i >= 0; --i) {
+        int v = order[i];
+        Mint t = unit();
+        left[v] = outside.size();
+        for (int u : g[v]) {
+            if (parent[u] != v || u == heavy[v]) continue;
+            slot[u] = outside.size();
+            outside.push_back(value[u]);
+            t = join(t, value[u]);
+        }
+        right[v] = outside.size();
+        auto f = path[pos[v]] = action(v, t);
+        value[v] = f.b;
+        if (heavy[v] >= 0) value[v] += f.a * value[heavy[v]];
+    }
+    atcoder::segtree<Mint, join, unit> branches(outside);
+    atcoder::segtree<Affine, compose, identity> chains(path);
+
+    // 鎖の先頭の値を再計算し、その親へ変更を伝える。
+    Answer ans;
+    ans.reserve(x.$queries.size());
+    for (const auto& q : x.$queries) {
+        int v = q.$index - $base;
+        weight[v] $update q.$value;
+        while (true) {
+            chains.set(pos[v], action(v, branches.prod(left[v], right[v])));
+            int h = head[v];
+            Mint res = chains.prod(pos[h], finish[h]).b;
+            if (h == 0) {
+                ans.push_back(res.val());
+                break;
+            }
+            branches.set(slot[h], res);
+            v = parent[h];
+        }
+    }
+    return ans;
+}

@@ -1,0 +1,68 @@
+#include <atcoder/segtree>
+
+Answer solve(const Input& x) {
+    const auto& height=x.$height;
+    const auto& priority=x.$priority;
+    int n=height.size();
+    // 区間を$extremeの位置で分ける木を作る。
+    vector<int> parent(n,-1),stack;
+    for(int i=0;i<n;++i) {
+        int last=-1;
+        while(!stack.empty() && priority[stack.back()]$cmp priority[i]){
+            last=stack.back();
+            stack.pop_back();
+        }
+        if(last>=0)parent[last]=i;
+        if(!stack.empty())parent[i]=stack.back();
+        stack.push_back(i);
+    }
+    vector<vector<int>> children(n);
+    for(int i=0;i<n;++i)if(parent[i]>=0)children[parent[i]].push_back(i);
+    vector<int> order{stack.front()};
+    for(int i=0;i<n;++i)for(int u:children[order[i]])order.push_back(u);
+    $layout
+
+    // 鎖上の子の値に加算し、上下限で切り詰める関数を合成する。
+    constexpr long long inf=1LL<<61;
+    struct Clip {long long add,low,high;};
+    auto compose=[](Clip a,Clip b)->Clip{
+        return {min(1LL<<61,a.add+b.add),
+                clamp(b.low+a.add,a.low,a.high),
+                clamp(b.high+a.add,a.low,a.high)};
+    };
+    auto unit=[]()->Clip{return {0,0,1LL<<61};};
+    vector<bool> active(n);
+    vector<long long> side(n);
+    auto action=[&](int v)->Clip{
+        long long c=$price;
+        long long y=side[v];
+        if(active[v])return $active;
+        return $idle;
+    };
+    vector<Clip> path(n);
+    for(int v=0;v<n;++v)path[pos[v]]=action(v);
+    atcoder::segtree<Clip,compose,unit> chains(path);
+    // 高い位置から順に有効化し、変化した鎖の先頭から親へ値を伝える。
+    vector<int> ids(n);
+    iota(ids.begin(),ids.end(),0);
+    sort(ids.begin(),ids.end(),[&](int i,int j){return height[i]>height[j];});
+    long long ans=0;
+    for(int i=0;i<n;++i){
+        int v=ids[i];
+        active[v]=true;
+        while(true){
+            chains.set(pos[v],action(v));
+            int h=head[v];
+            long long value=chains.prod(pos[h],finish[h]).low;
+            v=parent[h];
+            if(v<0){
+                // この高さから次の高さまで根の値は変わらない。
+                long long next=i+1<n?height[ids[i+1]]:0;
+                ans+=value*(height[ids[i]]-next);
+                break;
+            }
+            side[v]=value;
+        }
+    }
+    return ans;
+}

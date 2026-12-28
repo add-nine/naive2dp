@@ -1,0 +1,40 @@
+Answer solve(const Input& x){
+    auto pairs=[](int t){return t*(t-1)/2;};
+    int n=x.$size,len=pairs(n);
+    vector<long long> pref{0};
+    vector<int> before;
+    // 各記号の前に反対側の記号が何個あるかを数える。
+    int k=0;
+    for(int i=0;i<len;++i){
+        if(x.$field[$index]==$mark){
+            before.push_back(pref.size()-1);
+            ++k;
+        }else pref.push_back(pref.back()+k);
+    }
+    // 合計 z 組を成分内に持てる最小頂点数。余った頂点は単独の成分にできる。
+    static vector<int> need{0};
+    for(int z=need.size();z<=len;++z){
+        int best=INT_MAX;
+        for(int d=2;pairs(d)<=z;++d)best=min(best,need[z-pairs(d)]+d);
+        need.push_back(best);
+    }
+    if(need[k]<=n)return 0;
+    long long ans=LLONG_MAX;
+    // サイズ d の成分ができる前後で k をまたぐ併合を調べる。
+    for(int d=2;d<=n;++d){
+        int a=1,pos=pairs(d);
+        int high=min(pairs(n-d),k+d/2*(d-d/2)-pos);
+        for(int z=max(0,k+1-pos);z<=high;++z){
+            if(need[z]+d>n)continue;
+            int extra=pos+z-k;
+            // 同じ併合後の値なら、併合前の値が大きいほど必要な移動は少ない。
+            while(a*(d-a)<extra)++a;
+            int prev=pos+z-a*(d-a);
+            if(prev>=k||extra<=before[prev])return 0;
+            int keep=before[prev];
+            long long swaps=pref[extra]-pref[keep]-1LL*prev*(extra-keep);
+            ans=min(ans,swaps);
+        }
+    }
+    return ans*${unit}LL;
+}

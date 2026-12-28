@@ -229,6 +229,13 @@ def covers(points, low, high):
 
 
 def infer_resources(schema, oracle, seed, log):
+    if schema.kind == "bool":
+        return infer_tasks(schema, oracle, seed, log)
+    if schema.kind == "modular":
+        from box_product import infer_box
+
+        return infer_box(schema, oracle, log)
+
     if schema.kind not in ("int", "int64") or len(schema.lengths) != 1 or schema.domain.constraints:
         return []
     n = next(iter(schema.lengths))
@@ -236,6 +243,8 @@ def infer_resources(schema, oracle, seed, log):
     if not 1 <= len(cols) <= 3 or any(c.minimum < 0 or schema.fields[c.array].get("offset") for c in cols):
         return []
     budgets = tuple(k for k in schema.fields if k != n and k not in {c.array for c in cols})
+    if len(cols) == 1 and len(budgets) > 2:
+        return infer_purchases(schema, oracle, seed, log, n, cols[0], budgets)
     if len(budgets) != 2 or any(schema.fields[k]["type"] not in ("int", "int64") for k in budgets):
         return []
     l, h = schema.small_bounds(n)
@@ -300,3 +309,412 @@ def infer_resources(schema, oracle, seed, log):
     m = models[0]
     log("resource-vectors", actions=m.actions, skip=m.skip, bonus=m.bonus)
     return models
+
+
+@dataclass(frozen=True)
+class Purchases:
+    """A box of shared supplies and independently covered row demands."""
+
+    length: str
+    demand: Column
+    supplies: tuple
+    failure: int
+
+    def describe(self):
+        return {
+            "topology": "scan",
+            "operator": "resource-vectors",
+            "actions": "integer covering",
+            **asdict(self),
+        }
+
+    def evaluate(self, x):
+        # Independent small interpreter: keep every feasible consumption
+        # vector, without projecting away a resource as in the submitted code.
+        cap = [x[c] for _, _, c in self.supplies]
+        sizes = [x[a] for a, _, _ in self.supplies]
+        costs = [x[b] for _, b, _ in self.supplies]
+        dp = {tuple(0 for _ in cap)}
+        for i in range(x[self.length]):
+            d = self.demand.value(x, i)
+            after = set()
+            for used in dp:
+                avail = [
+                    range(min(c - u, (d + v - 1) // v) + 1) for c, u, v in zip(cap, used, sizes, strict=True)
+                ]
+                for q in product(*avail):
+                    if sum(a * b for a, b in zip(q, sizes, strict=True)) >= d:
+                        after.add(tuple(a + b for a, b in zip(q, used, strict=True)))
+            dp = after
+        return min((sum(a * b for a, b in zip(q, costs, strict=True)) for q in dp), default=self.failure)
+
+    def plans(self, s):
+        n = s.fields[self.length]["max"]
+
+        def maximum(k):
+            return s.fields[k]["max"]
+
+        bounds = tuple(maximum(c) for _, _, c in self.supplies)
+        if (
+            n >= 1 << 29
+            or max(bounds) >= 1 << 28
+            or abs(self.failure) >= 1 << 61
+            or self.demand.maximum + sum(maximum(a) * maximum(c) for a, _, c in self.supplies) >= 1 << 60
+            or sum(maximum(b) * maximum(c) for _, b, c in self.supplies)
+            >= 1 << (30 if s.kind == "int" else 61)
+        ):
+            return
+        for h in range(len(bounds)):
+            cells = steps = 1
+            for j, c in enumerate(bounds):
+                if j != h:
+                    cells *= c + 1
+                    steps *= (c + 1) * (c + 2) // 2
+            if cells < 1 << 28:
+                yield ResourcePlan(
+                    "budget-cover",
+                    "O(N product (B_i+1)(B_i+2)/2)",
+                    n * (7 * steps + 16 * cells),
+                    2 * cells,
+                    65536 + s.input_bytes() + 8 * cells,
+                    "int64",
+                    ("positive prices and units", "free surplus on each row"),
+                    h,
+                    bounds,
+                )
+
+    def cpp(self, plan):
+        a, b, c = self.supplies[plan.hidden]
+        axes = [r for i, r in enumerate(self.supplies) if i != plan.hidden]
+        init, outer, inner, finish = "", "", "", ""
+        src = delta = covered = price = "0LL"
+        for j, (unit, cost, limit) in enumerate(axes):
+            init += f"int cap{j}=x.{limit}, stride{j}=size; size*=cap{j}+1;"
+            outer += f"for(int take{j}=0;take{j}<=cap{j};++take{j})"
+            inner += f"for(int used{j}=0;used{j}+take{j}<=cap{j};++used{j})"
+            finish += f"for(int used{j}=0;used{j}<=cap{j};++used{j})"
+            src += f"+used{j}*stride{j}"
+            delta += f"+take{j}*stride{j}"
+            covered += f"+1LL*take{j}*x.{unit}"
+            price += f"+1LL*used{j}*x.{cost}"
+        return f"""Answer solve(const Input& x){{
+            int size=1;
+            {init}
+            int limit=x.{c};
+            long long unit=x.{a};
+            // 他の資源の使用量を固定し、残る資源の最小使用量だけを持つ。
+            vector<int> dp(size,limit+1),next(size);
+            dp[0]=0;
+            for(int i=0;i<x.{self.length};++i){{
+                fill(next.begin(),next.end(),limit+1);
+                {outer}{{
+                    long long lack=max(0LL,(long long){self.demand.cpp()}-({covered}));
+                    long long need=(lack+unit-1)/unit;
+                    if(need>limit){"continue;" if axes else f"return {self.failure}LL;"}
+                    int add=need,delta={delta};
+                    {inner}{{
+                        int from={src};
+                        next[from+delta]=min(next[from+delta],dp[from]+add);
+                    }}
+                }}
+                dp.swap(next);
+            }}
+            // 上限内の組み合わせについて、全資源の購入費を合計する。
+            long long best=LLONG_MAX;
+            {finish}{{
+                int count=dp[{src}];
+                if(count<=limit)best=min(best,{price}+1LL*count*x.{b});
+            }}
+            return best==LLONG_MAX?{self.failure}LL:best;
+        }}"""
+
+    def holdouts(self, s, seed):
+        rng = Random(seed)
+        for i in range(12):
+            n = rng.randint(2, min(s.small_bounds(self.length)[1], 5))
+            row = {}
+            total = 0
+            for a, b, c in self.supplies:
+                for k in (a, b, c):
+                    row[k] = rng.randint(1, min(s.small_bounds(k)[1], 6 if k == c else 50))
+                total += row[a] * row[c]
+            upper = min(s.small_bounds(ref(self.demand))[1], max(1, (1 + i % 3) * total // n))
+            demands = [(rng.randint(1, upper),) for _ in range(n)]
+            yield {self.length: n, **row, **make_rows((self.demand,), demands)}
+
+
+def infer_purchases(s, oracle, seed, log, n, demand, fields):
+    from math import prod
+
+    from identify import identify
+
+    if not 3 <= len(fields) <= 12 or len(fields) % 3 or demand.minimum != 1 or s.shifted or s.domain.cases:
+        return []
+    if any(
+        s.fields[k]["type"] not in ("int", "int64")
+        or s.fields[k]["min"] != 1
+        or s.small_bounds(k)[0] != 1
+        or s.small_bounds(k)[1] < 3
+        for k in fields
+    ):
+        return []
+    d = len(fields) // 3
+    if (
+        s.small_bounds(n)[0] != 1
+        or s.small_bounds(n)[1] < 2
+        or s.small_bounds(ref(demand))[0] != 1
+        or s.small_bounds(ref(demand))[1] < d + 1
+    ):
+        return []
+
+    def at(t, params):
+        return oracle.ask({n: 1, **make_rows((demand,), [(t,)]), **params})
+
+    # With unit demand the lower envelope of prices identifies every
+    # price variable independently of the stock and conversion factors.
+    uniform = dict.fromkeys(fields, 3)
+    if at(1, uniform) != 3:
+        return []
+    prices = [k for k in fields if at(1, {**uniform, k: 1}) == 1]
+    if len(prices) != d:
+        return []
+    supplies = []
+    available = [k for k in fields if k not in prices]
+    for price in prices:
+        # At demand two, doubling the yield of the cheap good costs one,
+        # doubling its stock costs two. All other changes still need an
+        # expensive purchase or leave the instance infeasible.
+        single = {k: 3 if k in prices and k != price else 1 for k in fields}
+        responses = {k: at(2, {**single, k: 2}) for k in available}
+        units = [k for k, v in responses.items() if v == 1]
+        stocks = [k for k, v in responses.items() if v == 2]
+        if len(units) != 1 or len(stocks) != 1:
+            return []
+        unit, stock = units[0], stocks[0]
+        available.remove(unit)
+        available.remove(stock)
+        supplies.append((unit, price, stock))
+    if prod((s.small_bounds(c)[1] + 1) * (s.small_bounds(c)[1] + 2) // 2 for _, _, c in supplies) > 100000:
+        return []
+    failure = at(d + 1, dict.fromkeys(fields, 1))
+    model = Purchases(n, demand, tuple(supplies), failure)
+    return identify(s, oracle, [model], model.holdouts(s, seed ^ 0xAD90), log)
+
+
+@dataclass(frozen=True)
+class TaskClosure:
+    n: str
+    array: str
+    tag: str
+    rare: int
+    parent: str
+    need: str
+    gain: str
+    initial: int
+    guarded: bool
+    increment: int
+    bias: int
+    limit: int
+
+    def describe(self):
+        return {"operator": "monotone closure with sparse affine actions", **asdict(self)}
+
+    def evaluate(self, x):
+        # Exhaustively consider orderings in the interpreter. In particular,
+        # don't use the exchange argument of the generated program here.
+        rows = x[self.array]
+        power = {0: self.initial}
+        for mask in range(1 << len(rows)):
+            if mask not in power:
+                continue
+            a = power[mask]
+            for i, r in enumerate(rows):
+                if mask >> i & 1:
+                    continue
+                if self.parent:
+                    p = r[self.parent] - 2
+                    if p >= len(rows) or p >= 0 and not (mask >> p & 1):
+                        continue
+                rare = r[self.tag] == self.rare
+                if (not rare or self.guarded) and r[self.need] > a:
+                    continue
+                g = r[self.gain]
+                v = a * (g + self.increment) + self.bias if rare else a + g
+                dest = mask | 1 << i
+                power[dest] = max(power.get(dest, -1), v)
+        return (1 << len(rows)) - 1 in power
+
+    def bounded_evaluate(self, x):
+        if len(x[self.array]) <= 13:
+            return self.evaluate(x)
+
+    def plans(self, s):
+        n = s.fields[self.n]["max"]
+        k = min(n, self.limit)
+        if n >= 1 << 28 or k > 20:
+            return
+        cells = (n + 24) * (1 << k)
+        yield Plan(
+            "task-closure",
+            "O(2^K K N log N)",
+            (1 + (k << k) // 2) * n * (8 + 6 * n.bit_length()),
+            cells,
+            cells + 128 * n + s.input_bytes() + 65536,
+            assumptions=("nonnegative gains", "inflationary affine actions", "one prerequisite per task"),
+        )
+
+    def cpp(self, plan):
+        par = f"min<long long>(n,a[i].{self.parent}-2)" if self.parent else "-1"
+        guard = f"||a[i].{self.need}>dp[mask].value" if self.guarded else ""
+        return f"""Answer solve(const Input& x){{
+            const auto& a=x.{self.array};
+            int n=ssize(a);
+            vector<int> special,parent(n);
+            vector<vector<int>> children(n);
+            long long cap={self.initial};
+            for(int i=0;i<n;i++){{
+                parent[i]={par};
+                if(0<=parent[i]&&parent[i]<n)children[parent[i]].push_back(i);
+                if(a[i].{self.tag}=={self.rare})special.push_back(i);
+                cap=max<long long>(cap,a[i].{self.need});
+            }}
+            struct State{{
+                long long value=-1;
+                vector<char> done;
+            }};
+            auto available=[&](const State& s,int i){{
+                int p=parent[i];
+                return p<0||(p<n&&s.done[p]);
+            }};
+            // 加算を倍率 1 以上の操作より先に行っても、その後の値は減らない。
+            auto close=[&](State& s){{
+                using Item=pair<long long,int>;
+                priority_queue<Item,vector<Item>,greater<Item>> q;
+                auto push=[&](int i){{
+                    if(!s.done[i]&&a[i].{self.tag}!={self.rare})q.emplace(a[i].{self.need},i);
+                }};
+                for(int i=0;i<n;i++)if(available(s,i))push(i);
+                while(!q.empty()&&q.top().first<=s.value){{
+                    int i=q.top().second;
+                    q.pop();
+                    s.done[i]=true;
+                    s.value=min<__int128>(cap,(__int128)s.value+a[i].{self.gain});
+                    for(int j:children[i])push(j);
+                }}
+            }};
+            // 特別な操作の集合が同じなら、加算をすべて済ませた後の値が最大の状態を残す。
+            int k=ssize(special);
+            vector<State> dp(1<<k);
+            dp[0]={{{self.initial},vector<char>(n)}};
+            close(dp[0]);
+            for(int mask=0;mask<(1<<k);mask++){{
+                if(dp[mask].value<0)continue;
+                for(int j=0;j<k;j++){{
+                    int i=special[j];
+                    if(mask>>j&1||!available(dp[mask],i){guard})continue;
+                    State s=dp[mask];
+                    s.done[i]=true;
+                    s.value=min<__int128>(cap,(__int128)s.value*((__int128)a[i].{self.gain}+{self.increment})+{self.bias});
+                    close(s);
+                    auto& next=dp[mask|1<<j];
+                    if(next.value<s.value)next=move(s);
+                }}
+            }}
+            return dp.back().value>=0&&ranges::find(dp.back().done,0)==dp.back().done.end();
+        }}"""
+
+
+def infer_tasks(s, oracle, seed, log):
+    from itertools import permutations
+
+    from identify import identify
+
+    if s.domain.cases or len(s.fields) != 2 or len(s.domain.constraints) != 1:
+        return []
+    c = s.domain.constraints[0]
+    if c["kind"] != "occurrence_cap" or not c["member"] or not 1 <= c["max"] <= 20:
+        return []
+    key, tag, rare = c["array"], c["member"], c["value"]
+    spec = s.fields[key]
+    cols = spec["element"]["fields"]
+    n = spec["length"]
+    if (
+        len(cols) not in (3, 4)
+        or spec.get("offset", 0) != 3 - len(cols)
+        or any(k in spec for k in ("scale", "power_of_two", "power_base", "add_length"))
+        or any(v["type"] not in ("int", "int64") or v["min"] < 0 for v in cols.values())
+    ):
+        return []
+    other = cols[tag]["min"] + cols[tag]["max"] - rare
+    bounds = {k: s.small_bounds(f"{key}[$i].{k}") for k in cols}
+    offset = int(len(cols) == 4)
+    lo, hi = s.small_bounds(n)
+    if (
+        lo > 1 + offset
+        or not 4 <= hi - offset <= 12
+        or cols[tag]["max"] - cols[tag]["min"] != 1
+        or bounds[tag] != (min(rare, other), max(rare, other))
+    ):
+        return []
+
+    def obj(rows):
+        return {n: len(rows) + offset, key: rows}
+
+    # The feasibility threshold of a single ordinary action reveals
+    # the initial resource. Swap the columns and test each candidate.
+    base = {k: v[0] for k, v in bounds.items()}
+    base[tag] = other
+    family = []
+    for need, gain, *tail in permutations(k for k in cols if k != tag):
+        parent = tail[0] if tail else ""
+        if parent and (cols[parent]["min"] != 1 or bounds[parent][0] != 1 or bounds[parent][1] < 3):
+            continue
+        low, high = bounds[need]
+        if high - low < 3 or not oracle.ask(obj([base])) or oracle.ask(obj([{**base, need: high}])):
+            continue
+        while high - low > 1:
+            v = (low + high) // 2
+            if oracle.ask(obj([{**base, need: v}])):
+                low = v
+            else:
+                high = v
+        for guarded, inc, bias in product((False, True), range(2), range(2)):
+            if cols[gain]["min"] + inc >= 1:
+                family.append(
+                    TaskClosure(n, key, tag, rare, parent, need, gain, low, guarded, inc, bias, c["max"])
+                )
+    if not family:
+        return []
+    rng = Random(seed ^ 0xCA5)
+
+    def probes():
+        for t in range(96):
+            m = rng.choice(family)
+            count = rng.randint(2, min(hi - offset, 6))
+            chosen = set(rng.sample(range(count), rng.randint(1, min(count, c["max"]))))
+            rows = []
+            for j in range(count):
+                a, b = bounds[m.gain]
+                g = rng.randint(a, min(b, a + 4))
+                u, v = bounds[m.need]
+                r = {
+                    tag: rare if j in chosen else other,
+                    m.gain: g,
+                    m.need: rng.randint(u, min(v, m.initial + 8)),
+                }
+                if m.parent:
+                    r[m.parent] = rng.randint(1, min(j + 1, bounds[m.parent][1]))
+                rows.append(r)
+            # Read a composed action through the guard of the next action.
+            if t % 2 == 0:
+                count = 2 + int(t % 4 == 0)
+                rows = [{**base, tag: rare if j == count - 2 else other, m.gain: g} for j in range(count)]
+                if m.parent:
+                    for j, r in enumerate(rows):
+                        r[m.parent] = j + 1
+                rows[-1][m.need] = min(
+                    v, (m.initial + g * (count - 2)) * (g + m.increment) + m.bias + (t // 2) % 2
+                )
+            yield obj(rows)
+
+    return identify(s, oracle, family, probes(), log)

@@ -1,0 +1,64 @@
+#include <atcoder/modint>
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$MOD>;
+    const auto& a=x.$X;
+    int n=x.$N;
+    constexpr int sign=$SIGN;
+    const vector<Mint> weight={$WEIGHTS};
+    vector<Mint> ifac(n+1,1);
+    Mint total=1;
+    for(int i=1;i<=n;++i){
+        total*=a[i]-a[i-1];
+        ifac[i]=ifac[i-1]/i;
+    }
+    // 距離 t を指定して i 番目の位置を i*t だけずらす。端点の順序が変わる所で区切る。
+    struct Line{long long a,b;};
+    vector<Line> lines;
+    for(int i=0;i<n;++i){
+        lines.push_back({sign*a[i+(sign<0)],sign*i});
+        lines.push_back({sign*a[i+(sign>0)],sign*i});
+    }
+    struct Fraction{long long num,den;};
+    vector<Fraction> cuts={{0,1},{a[n]-a[0],1}};
+    for(int i=0;i<2*n;++i)for(int j=0;j<i;++j)if(i/2!=j/2){
+        auto u=lines[i],v=lines[j];
+        cuts.push_back({sign*(u.a-v.a),i/2-j/2});
+    }
+    ranges::sort(cuts,[](auto u,auto v){return u.num*v.den<v.num*u.den;});
+    vector<Line> low(n),high(n);
+    vector<Mint> dp(n+1);
+    Mint ans=0;
+    for(int h=1;h<int(cuts.size());++h){
+        auto u=cuts[h-1],v=cuts[h];
+        if(u.num*v.den==v.num*u.den)continue;
+        auto key=[&](Line l){return l.a*(u.den+v.den)-l.b*(u.num+v.num);};
+        // 単調な配置に必要な下限は先頭側から、上限は末尾側から伝える。
+        for(int i=0;i<n;++i){
+            low[i]=lines[2*i];
+            high[i]=lines[2*i+1];
+        }
+        for(int i=1;i<n;++i)if(key(low[i])<key(low[i-1]))low[i]=low[i-1];
+        for(int i=n-1;i>0;--i)if(key(high[i-1])>key(high[i]))high[i-1]=high[i];
+        bool feasible=true;
+        for(int i=0;i<n;++i)if(key(low[i])>=key(high[i]))feasible=false;
+        Mint left=Mint(u.num)/u.den,step=Mint(v.num)/v.den-left,t=left;
+        // 固定した端点順のもとで体積は多項式になる。積分用の重みで各点の値を加える。
+        for(Mint w:weight){
+            dp[0]=1;
+            for(int j=0;j<n;++j){
+                dp[j+1]=0;
+                if(!feasible)continue;
+                // 順序に違反する隣接対を包除する。連続する違反は共通区間での逆順の配置に対応する。
+                for(int i=j;i>=0 && key(high[i])>key(low[j]);--i){
+                    int k=j-i+1;
+                    Mint width=high[i].a-low[j].a-(high[i].b-low[j].b)*t;
+                    Mint y=dp[i]*width.pow(k)*ifac[k];
+                    dp[j+1]+=k%2?y:-y;
+                }
+            }
+            ans+=step*w*($MASS)*($DERIVATIVE);
+            t+=step;
+        }
+    }
+    return ($BASE+ans/total).val();
+}

@@ -1,0 +1,209 @@
+#include <atcoder/convolution>
+
+Answer solve(const Input& x){
+    using Mint=atcoder::static_modint<$mod>;
+    using Poly=vector<Mint>;
+    using Block=array<Poly,4>;
+    const Mint weight[2][2]={$weights},edge[2][2]={$edge};
+    $traversal
+    int m=x.$queries.size();
+    vector<vector<int>> pins(n);
+    for(int j=0;j<m;++j)pins[x.$queries[j].$index-$base].push_back(j);
+
+    // 頂点と問い合わせを合わせた個数で重い子を選ぶ。
+    vector<int> mass(n),heavy(n,-1);
+    for(int i=n-1;i>=0;--i){
+        int u=order[i];
+        mass[u]+=1+pins[u].size();
+        if(i){
+            int p=parent[u];
+            mass[p]+=mass[u];
+            if(heavy[p]<0||mass[heavy[p]]<mass[u])heavy[p]=u;
+        }
+    }
+    $fold
+    enum Op {Vertex,Point,Send,Lift,Fork,Along};
+    struct Node{
+        Op op;
+        int left,right,degree,channels;
+        bool needed;
+        Block value;
+    };
+    vector<Node> nodes;
+    nodes.reserve(3*n+2*m);
+    auto add=[&](Op op,int a,int b=-1){
+        bool leaf=(op==Vertex||op==Point);
+        int d=leaf?1:nodes[a].degree;
+        bool needed=leaf?op==Point:nodes[a].needed;
+        if(b>=0){
+            d+=nodes[b].degree;
+            needed|=nodes[b].needed;
+        }
+        int channels=op==Lift?4:op==Along?nodes[b].channels:2;
+        nodes.push_back({op,a,b,d,channels,needed,{}});
+        return int(nodes.size())-1;
+    };
+    auto combine=[&](vector<int>& ids,Op op){
+        return fold(ids,[&](int u){ return nodes[u].degree; },[](int u){ return u; },
+                    [&](int a,int b){return add(op,a,b);});
+    };
+    // 鎖の外の部分木は状態別の積、鎖の中は行列積にする。
+    vector<int> branch(n);
+    for(int k=n-1;k>=0;--k){
+        int root=order[k];
+        if(root&&heavy[parent[root]]==root)continue;
+        vector<int> chain;
+        for(int v=root;v>=0;v=heavy[v]){
+            vector<int> factors{add(Vertex,v)};
+            for(int j:pins[v])factors.push_back(add(Point,j));
+            for(int u:g[v])if(parent[u]==v&&u!=heavy[v])factors.push_back(branch[u]);
+            int current=combine(factors,Fork);
+            chain.push_back(heavy[v]<0?current:add(Lift,current));
+        }
+        int id=combine(chain,Along);
+        branch[root]=root?add(Send,id):id;
+    }
+
+    // 状態を移す線形写像。逆向きの計算では転置を使う。
+    auto linear=[&](Op op,const Block& a,Block& b,bool transpose){
+        for(int i=0;i<2;++i)for(int j=0;j<2;++j){
+            if(edge[i][j]==0)continue;
+            int from=op==Send?j:i,to=op==Send?i:2*i+j;
+            if(transpose)swap(from,to);
+            for(int k=0;k<int(a[from].size());++k)b[to][k]+=edge[i][j]*a[from][k];
+        }
+    };
+    auto triples=[](const Node& v,auto visit){
+        if(v.op==Fork){
+            visit(0,0,0);
+            visit(1,1,1);
+        }else{
+            int cols=v.channels/2;
+            for(int i=0;i<2;++i)for(int j=0;j<cols;++j)for(int k=0;k<2;++k)
+                visit(2*i+k,k*cols+j,i*cols+j);
+        }
+    };
+    auto transform=[](Block& a,int channels,int len){
+        for(int i=0;i<channels;++i){
+            a[i].resize(len);
+            atcoder::internal::butterfly(a[i]);
+        }
+    };
+    auto extract=[](Poly& a,int start,int length){
+        Mint scale=Mint(a.size()).inv();
+        atcoder::internal::butterfly_inv(a);
+        for(int i=0;i<length;++i)a[i]=a[start+i]*scale;
+        a.resize(length);
+    };
+    auto width=[](const Node& v){
+        return v.degree<=48?0:int(bit_ceil(unsigned(v.degree)));
+    };
+    auto init=[](Block& a,int channels,int size){
+        for(int i=0;i<channels;++i)a[i].assign(size,Mint(0));
+    };
+    // 評価点 q は、どちらの状態にも同じ因子 X-q を掛ける葉として置く。
+    for(Node& v:nodes){
+        auto& c=v.value;
+        if(v.op==Vertex||v.op==Point){
+            for(int i=0;i<2;++i){
+                if(v.op==Vertex)c[i]={weight[i][0],weight[i][1]};
+                else c[i]={-Mint(x.$queries[v.left].$point),1};
+            }
+            continue;
+        }
+        Node& a=nodes[v.left];
+        if(v.right<0){
+            init(c,v.channels,v.degree+1);
+            linear(v.op,a.value,c,false);
+            a.value={};
+            continue;
+        }
+        Node& b=nodes[v.right];
+        int len=width(v);
+        if(!len){
+            init(c,v.channels,v.degree+1);
+            triples(v,[&](int i,int j,int k){
+                for(int u=0;u<=a.degree;++u)for(int t=0;t<=b.degree;++t)
+                    c[k][u+t]+=a.value[i][u]*b.value[j][t];
+            });
+        }else{
+            // 積の次数が変換長と等しい場合だけ最高次の項を別に計算する。
+            array<Mint,4> lead{};
+            if(len==v.degree)triples(v,[&](int i,int j,int k){
+                lead[k]+=a.value[i].back()*b.value[j].back();
+            });
+            transform(a.value,a.channels,len);
+            transform(b.value,b.channels,len);
+            init(c,v.channels,len);
+            triples(v,[&](int i,int j,int k){
+                for(int t=0;t<len;++t)c[k][t]+=a.value[i][t]*b.value[j][t];
+            });
+            for(int k=0;k<v.channels;++k){
+                extract(c[k],0,min(len,v.degree+1));
+                if(len==v.degree){
+                    c[k][0]-=lead[k];
+                    c[k].push_back(lead[k]);
+                }
+            }
+        }
+        if(!b.needed)a.value={};
+        if(!a.needed)b.value={};
+    }
+
+    $denominator
+    $reciprocal
+    // 全ての評価点の積 G(X) で割ったときの X^(-1) の係数を調べる。
+    // 係数は高い添字から逆順に格納し、積の転置を畳み込みで計算する。
+    auto f=product(product,0,m);
+    f.resize(n+1);
+    auto kernel=reciprocal(f,n+1);
+    reverse(kernel.begin(),kernel.end());
+    kernel.resize(n+m);
+    Block outer;
+    outer[0]=outer[1]=move(kernel);
+    Answer ans(m);
+    auto visit=[&](auto&& self,int id,Block outside)->void{
+        Node& v=nodes[id];
+        if(v.op==Point){
+            // この葉だけ X-q が残らないので、指定状態の多項式を q で評価した値になる。
+            ans[v.left]=outside[0][0].val();
+            return;
+        }
+        Node& a=nodes[v.left];
+        Block left,right;
+        if(v.right<0){
+            init(left,a.channels,v.degree);
+            linear(v.op,outside,left,true);
+            self(self,v.left,move(left));
+            return;
+        }
+        Node& b=nodes[v.right];
+        int len=width(v);
+        if(a.needed)init(left,a.channels,len?len:a.degree);
+        if(b.needed)init(right,b.channels,len?len:b.degree);
+        if(!len){
+            triples(v,[&](int i,int j,int k){
+                if(a.needed)for(int u=0;u<a.degree;++u)for(int t=0;t<=b.degree;++t)
+                    left[i][u]+=outside[k][u+b.degree-t]*b.value[j][t];
+                if(b.needed)for(int u=0;u<b.degree;++u)for(int t=0;t<=a.degree;++t)
+                    right[j][u]+=outside[k][u+a.degree-t]*a.value[i][t];
+            });
+        }else{
+            // 順方向で求めた左右の変換結果を再利用する。
+            transform(outside,v.channels,len);
+            triples(v,[&](int i,int j,int k){
+                if(a.needed)for(int t=0;t<len;++t)left[i][t]+=outside[k][t]*b.value[j][t];
+                if(b.needed)for(int t=0;t<len;++t)right[j][t]+=outside[k][t]*a.value[i][t];
+            });
+            if(a.needed)for(int i=0;i<a.channels;++i)extract(left[i],b.degree,a.degree);
+            if(b.needed)for(int j=0;j<b.channels;++j)extract(right[j],a.degree,b.degree);
+        }
+        a.value={};
+        b.value={};
+        outside={};
+        if(a.needed)self(self,v.left,move(left));
+        if(b.needed)self(self,v.right,move(right));
+    };
+    visit(visit,branch[0],move(outer));
+    return ans;
+}

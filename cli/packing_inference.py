@@ -180,7 +180,9 @@ def infer_packing(schema, oracle, seed, log):
         return []
     n = next(iter(schema.lengths))
     cols = columns(schema)
-    if not 2 <= len(cols) <= 3 or any(c.minimum < 0 or schema.fields[c.array].get("offset") for c in cols):
+    if any(c.minimum < 0 for c in cols):
+        return infer_balanced(schema, oracle, n, cols, seed, log)
+    if not 2 <= len(cols) <= 3 or any(schema.fields[c.array].get("offset") for c in cols):
         return []
     scalars = tuple(k for k in schema.fields if k != n and k not in {c.array for c in cols})
     if not 1 <= len(scalars) <= 2 or any(
@@ -225,3 +227,192 @@ def infer_packing(schema, oracle, seed, log):
         opening=m.opening,
     )
     return models
+
+
+def infer_reuse(s, oracle, seed, log):
+    from identify import identify
+    from packing import Reusable
+
+    if (
+        s.kind not in ("int", "int64")
+        or s.domain.cases
+        or s.shifted
+        or s.missing is not None
+        or s.output.get("modulus_field")
+        or len(s.lengths) != 1
+        or len(s.domain.constraints) != 1
+    ):
+        return []
+    (n,) = s.lengths
+    cols = columns(s)
+    scalars = s.fields.keys() - {n} - {c.array for c in cols}
+    if len(cols) != 2 or len(scalars) != 1 or s.small_bounds(n)[0] != 1 or s.small_bounds(n)[1] < 3:
+        return []
+    (k,) = scalars
+    if (
+        s.fields[k]["type"] not in ("int", "int64")
+        or s.fields[k]["min"] < 0
+        or s.small_bounds(k)[0] != 1
+        or not 12 <= s.small_bounds(k)[1] <= 1000
+    ):
+        return []
+    for a, b in permutations(cols):
+        u = a.maximum
+        if (
+            a.minimum != 2
+            or s.small_bounds(ref(a))[0] != 2
+            or s.small_bounds(ref(b))[0] != 1
+            or b.minimum != 1
+            or u > 500
+            or s.small_bounds(ref(a))[1] < 6
+            or s.small_bounds(ref(b))[1] < 5
+            or s.domain.constraints
+            != [
+                {
+                    "kind": "bound",
+                    "left": ref(b).replace("$i", "*"),
+                    "right": ref(a).replace("$i", "*"),
+                    "coeff": [0, 1, -1, 1],
+                }
+            ]
+        ):
+            continue
+
+        def ask(t, rows, a=a, b=b):
+            return {n: len(rows), k: t, **make_rows((a, b), rows)}
+
+        first = oracle.ask(ask(1, [(6, 1)]))
+        second = oracle.ask(ask(2, [(6, 1)]))
+        base = (2 * first - second, second - first)
+        costs = []
+        rewards = []
+        for high, low in ((2, 1), (3, 1), (3, 2), (4, 2), (5, 4)):
+
+            def gain(t, high=high, low=low, base=base):
+                return oracle.ask(ask(t, [(high, low)])) - linear(base, [t])
+
+            v = gain(high)
+            if v <= 0 or gain(high - 1) != 0:
+                return []
+            # On one row the distance to the second jump is the net cost.
+            l, r = 0, high
+            while r - l > 1:
+                mid = (l + r) // 2
+                if gain(high + mid) == v:
+                    l = mid
+                else:
+                    r = mid
+            if gain(high + r) != 2 * v:
+                return []
+            rewards.append(((1, high, low), v))
+            costs.append(((1, high, low), r))
+        cost = fit_integer(costs, unique=True)
+        value = fit_integer(rewards, unique=True)
+        if not cost or not value or max(map(abs, (*base, *cost, *value))) > 10**6:
+            return []
+        corners = [(2, 1), (u, 1), (u, u - 1)]
+        if any(not 1 <= linear(cost, row) <= row[0] or linear(value, row) < 0 for row in corners):
+            return []
+        bound = abs(base[0]) + s.fields[k]["max"] * (
+            abs(base[1]) + max(linear(value, row) for row in corners)
+        )
+        if bound >= 1 << (62 if s.kind == "int64" else 31):
+            return []
+        model = Reusable(n, k, a, b, base, cost, value)
+        rng = Random(seed)
+        probes = [
+            ask(rng.randint(2, 12), [(v := rng.randint(2, 6), rng.randrange(1, v)) for _ in range(i % 3 + 1)])
+            for i in range(20)
+        ]
+        return identify(s, oracle, [model], probes, log)
+    return []
+
+
+def infer_balanced(s, oracle, n, cols, seed, log):
+    from identify import identify
+    from packing import BalancedActions
+
+    if (
+        s.domain.cases
+        or s.domain.constraints
+        or len(cols) != 2
+        or any(s.fields[c.array].keys() - {"type", "length", "element"} for c in cols)
+    ):
+        return []
+    (cost, gain) = sorted(cols, key=lambda c: c.minimum)
+    params = s.fields.keys() - {n, cost.array, gain.array}
+    if len(params) != 1 or not cost.minimum < 0 < cost.maximum or gain.minimum < 1:
+        return []
+    (h,) = params
+    if s.fields[h]["type"] not in ("int", "int64") or s.fields[h]["min"] != 1:
+        return []
+    a, b = s.small_bounds(n)
+    l, r = s.small_bounds(h)
+    u, v = s.small_bounds(ref(cost))
+    x, y = s.small_bounds(ref(gain))
+    if (
+        a != 1
+        or not 2 <= b <= 20
+        or l != 1
+        or not 7 <= r <= 128
+        or not -4096 <= u < 0 < v <= 4096
+        or y - x < 2
+    ):
+        return []
+
+    def point(k, moves):
+        return {n: len(moves), h: k, **make_rows((cost, gain), moves)}
+
+    def ask(k, c, d):
+        return oracle.ask(point(k, [(c, d)]))
+
+    # A single repeated action separates the budget boundary from the
+    # reward threshold. The latter can then be varied independently.
+    ends = ask(1, u, y), ask(1, v, y)
+    if ends not in ((1, -1), (-1, 1)):
+        return []
+    sign = 1 if ends[0] == 1 else -1
+    left, right = sorted((sign * u, sign * v))
+    while left + 1 < right:
+        mid = (left + right) // 2
+        if ask(1, mid * sign, y) == 1:
+            left = mid
+        else:
+            right = mid
+
+    def threshold(d, t):
+        lo, hi = 0, r + 1
+        while lo + 1 < hi:
+            j = (lo + hi) // 2
+            if 1 <= ask(j, left * sign, d) <= t:
+                lo = j
+            else:
+                hi = j
+        return lo
+
+    rows = []
+    offsets = set()
+    for d in range(x, min(x + 6, y + 1)):
+        one, two = threshold(d, 1), threshold(d, 2)
+        if not 1 <= one < two < r:
+            continue
+        rows.append(((1, d), two - one))
+        offsets.add(two - 2 * one)
+    if len(rows) < 3 or len(offsets) != 1 or not (coeff := fit_integer(rows, unique=True)):
+        return []
+    model = BalancedActions(n, h, cost, gain, sign, left, tuple(coeff), offsets.pop())
+    if not any(model.plans(s)):
+        return []
+    lo, hi = sorted((sign * u, sign * v))
+    if not lo < left < hi:
+        return []
+
+    def probes():
+        for a, b in product((lo, left - 1), (left + 1, hi)):
+            for j in (r // 2, r):
+                yield point(j, [(a * sign, x), (b * sign, min(x + 4, y))])
+        rng = Random(seed)
+        for j in range(12):
+            yield s.draw(rng, j)
+
+    return identify(s, oracle, [model], probes(), log)

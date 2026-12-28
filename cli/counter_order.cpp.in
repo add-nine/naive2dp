@@ -1,0 +1,61 @@
+Answer solve(const Input& x){
+    const auto& s=x.$field;
+    const string guarded=$guarded;
+    int n=s.size();
+    vector<int> plus,minus,other;
+    vector<array<int,3>> before(n+1);
+    for(int u=0;u<n;++u){
+        before[u+1]=before[u];
+        int type=s[u]==$add[0]?0:s[u]==$remove[0]?1:2;
+        ++before[u+1][type];
+        (type==0?plus:type==1?minus:other).push_back(u);
+    }
+    int m=plus.size(),z=other.size();
+    plus.push_back(n);
+    minus.push_back(n);
+    other.push_back(n);
+
+    // 増減だけを抜き出し、残量が一つ前の値に戻る位置を求める。
+    vector<int> stack,back(n,n);
+    for(int u=0;u<n;++u){
+        if(s[u]==$add[0])stack.push_back(u);
+        if(s[u]==$remove[0]&&!stack.empty()){
+            back[stack.back()]=u;
+            stack.pop_back();
+        }
+    }
+    // 増加を i 個、中立の文字を k 個使い、残量が h の場合の最小交換回数。
+    const int inf=n*n+1;
+    vector<array<int,2>> dp((m+1)*(z+1),{inf,inf});
+    auto state=[&](int i,int k)->auto&{return dp[i*(z+1)+k];};
+    state(0,0)[0]=0;
+    for(int i=0;i<=m;++i)for(int k=0;k<=z;++k)for(int h=1;h>=0;--h){
+        int cur=state(i,k)[h];
+        if(cur==inf)continue;
+        int j=i-h;
+        int a=plus[i],b=minus[j],c=other[k];
+        auto relax=[&](int u,int v,int height,int cost){
+            int& best=state(u,v)[height];
+            best=min(best,cur+cost);
+        };
+        // 先頭の文字を直ちに出せる場合。残量が 2 以上の間は元の順序で進む。
+        if(a<min(b,c)){
+            if(!h)relax(i+1,k,1,0);
+            else{
+                int end=back[a];
+                if(end<n)relax(before[end][0],max(k,before[end][2]),1,0);
+            }
+            continue;
+        }
+        bool readable=c<n&&(h||guarded.find(s[c])==string::npos);
+        if(readable&&c<min(a,b)){
+            relax(i,k+1,h,0);
+            continue;
+        }
+        // 前に残る未使用の文字数が、選んだ文字を先頭に移す費用。
+        if(h)relax(i,k,0,0);
+        else if(i<m)relax(i+1,k,1,max(0,before[a][1]-j)+max(0,before[a][2]-k));
+        if(readable)relax(i,k+1,h,max(0,before[c][0]-i)+max(0,before[c][1]-j));
+    }
+    return state(m,z)[0]*${price}LL;
+}

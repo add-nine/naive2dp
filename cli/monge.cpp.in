@@ -1,0 +1,47 @@
+    // 指定個数を一旦外して各中継点に同じ料金を課す。同額なら個数の少ない経路を取る。
+    using State=pair<long long,int>;
+    vector<State> dp(end+1);
+    vector<pair<int,int>> candidates(end+1);
+    auto run=[&](long long fee){
+        int l=0,r=1;
+        candidates[0]={0,1};
+        auto via=[&](int i,int j){
+            auto [v,k]=dp[i];
+            return State(v+cost(i,j),k);
+        };
+        for(int i=1;i<=end;i++){
+            while(l+1<r&&candidates[l+1].second<=i)++l;
+            dp[i]=via(candidates[l].first,i);
+            if(i==end)break;
+            dp[i].first+=fee;
+            dp[i].second++;
+            // Monge 性より、新しい候補が勝つのは右端の連続した範囲だけ。
+            if(via(candidates[r-1].first,end)<=via(i,end))continue;
+            int last=end;
+            while(l<r){
+                auto [a,start]=candidates[r-1];
+                start=max(start,i+1);
+                if(via(i,start)<=via(a,start)){
+                    --r;
+                    last=start;
+                    continue;
+                }
+                while(last-start>1){
+                    int mid=(start+last)/2;
+                    if(via(i,mid)<=via(a,mid))last=mid;
+                    else start=mid;
+                }
+                break;
+            }
+            candidates[r++]={i,last};
+        }
+        return dp[end];
+    };
+    // 最適値は個数について離散凸となる。料金の境界で指定個数の最適値を復元する。
+    long long low=-1,high=bound+1;
+    while(high-low>1){
+        long long mid=(high+low)/2;
+        if(run(mid).second<=need)high=mid;
+        else low=mid;
+    }
+    return run(high).first-high*need;

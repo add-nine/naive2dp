@@ -1,0 +1,62 @@
+#include <atcoder/segtree>
+
+constexpr long long inf=1LL<<60;
+struct Block {
+    int size;
+    long long sum, first, last;
+};
+Block join(Block x,Block y){
+    return {x.size+y.size,x.sum+y.sum,max(x.first,y.first),min(x.last,y.last)};
+}
+Block empty_block(){return {0,0,-inf,inf};}
+
+Answer solve(const Input& x){
+    int n=x.@N,q=x.@Q;
+    struct Part {int row; Block value;};
+    vector<Part> parts;
+    parts.reserve(2*n);
+    vector<long long> base(n+1);
+    for(int i=0;i<n;++i){
+        long long a=@ZERO,b=@ONE,c=@TWO;
+        base[i+1]=base[i]+a;
+        long long u=b-a,v=c-b;
+        // 追加点が増える場合だけ、2 単位を一つの組にする。
+        if(u<v)parts.push_back({i,{2,u+v,u,v}});
+        else{
+            parts.push_back({i,{1,u,u,u}});
+            parts.push_back({i,{1,v,v,v}});
+        }
+    }
+    sort(parts.begin(),parts.end(),[](const Part& a,const Part& b){
+        return a.value.sum*b.value.size>b.value.sum*a.value.size;
+    });
+    int m=parts.size();
+    vector<array<int,2>> ids(n,{-1,-1});
+    for(int j=0;j<m;++j){
+        auto& p=ids[parts[j].row];
+        p[p[0]>=0]=j;
+    }
+    vector<array<int,3>> queries;
+    queries.reserve(q);
+    for(int i=0;i<q;++i)queries.push_back({@PREFIX,@BUDGET,i});
+    sort(queries.begin(),queries.end());
+    atcoder::segtree<Block,join,empty_block> seg(m);
+    Answer ans(q);
+    int pos=0;
+    for(auto [d,b,i]:queries){
+        // 指定された位置までの組を、1 単位あたりの追加点が高い順に有効にする。
+        while(pos<d){
+            for(int j:ids[pos++])if(j>=0)seg.set(j,parts[j].value);
+        }
+        int k=seg.max_right(0,[&](Block v){return v.size<=b;});
+        Block chosen=seg.prod(0,k);
+        long long gain=chosen.sum;
+        if(chosen.size<b){
+            // あと 1 単位なら、未選択の組から 1 単位だけ取るか、
+            // 境界の組を丸ごと取り、選択済みの組から 1 単位戻す。
+            gain+=max(seg.prod(k,m).first,parts[k].value.sum-chosen.last);
+        }
+        ans[i]=@SIGN*(base[d]+gain);
+    }
+    return ans;
+}

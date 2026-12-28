@@ -6,27 +6,12 @@ from dataclasses import dataclass
 
 from continuations import NAME, check
 from indexed import Plan
-from recursive_ir import Parser, cpp, literal, number, render
+from recursive_ir import Parser, cpp, literal, memo_map, number, render
 
 
 def without_cache(f):
-    """Elide only a local map with the complete, ordered argument tuple as key."""
-    if len(f.params) == 2:
-        (a, x), (b, y) = f.params
-        decl = re.search(rf"\bmap < pair < {a} , {b} > , {f.result} > ({NAME}) ;$", f.prefix)
-        if decl:
-            memo = decl[1]
-            lookup = re.search(
-                rf"\bauto ({NAME}) = pair \( {x} , {y} \) ; if \( {memo} \. contains \( \1 \) \) "
-                rf"return {memo} \[ \1 \] ; ",
-                f.body,
-            )
-            check(lookup)
-            body = f.body[: lookup.start()] + f.body[lookup.end() :]
-            body = body.replace(f"return {memo} [ {lookup[1]} ] = ", "return ")
-            check(not re.search(rf"\b({memo}|{lookup[1]})\b", body))
-            return f.prefix[: decl.start()].strip(), body
-    return f.prefix, f.body
+    clean, _ = memo_map(f)
+    return clean.prefix, clean.body
 
 
 def vars_in(e):

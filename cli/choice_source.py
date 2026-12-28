@@ -6,6 +6,7 @@ from choice_ir import (
     COUNT,
     ChoiceIR,
     Decision,
+    Pattern,
     add,
     diff,
     ite,
@@ -123,6 +124,78 @@ def count_loop(n):
         and ident(part(test, "left")) == k
     )
     return k, begin, part(test, "right"), statements(part(n, "body"))
+
+
+def size_of(node, name):
+    t = unwrap(node)
+    if t.type != "call_expression":
+        return False
+    f, args = call(t)
+    if f in ("int", "size_t", "static_cast<int>") and len(args) == 1:
+        return size_of(args[0], name)
+    if f in ("size", "ssize"):
+        return len(args) == 1 and text(unwrap(args[0])) == name
+    member = part(t, "function")
+    return (
+        not args
+        and member.type == "field_expression"
+        and text(part(member, "argument")) == name
+        and text(part(member, "field")) in ("size", "length")
+    )
+
+
+def comparison(t, operator, flip=None):
+    t = unwrap(t)
+    check(t.type == "binary_expression" and text(part(t, "operator")) == operator)
+    a, b = (unwrap(part(t, k)) for k in ("left", "right"))
+    if flip and flip(b):
+        a, b = b, a
+    return a, b
+
+
+def cursor_check(body, word, pattern, index, env_zero):
+    """Only accept a prefix increment after a successful character match.
+    A post-increment compares the old index and has different semantics.
+    """
+    inner = body[1]
+    check(inner.type == "for_range_loop" and ident(part(inner, "right")) == word)
+    check(text(part(inner, "type")) in ("char", "auto", "int"))
+    c = ident(part(inner, "declarator"))
+    check(c not in (word, pattern, index))
+    test, then = conditional(one_body(part(inner, "body")))
+    check(len(then) == 1)
+    left, right = comparison(test, "&&")
+
+    def at_end(t, op):
+        size, pos = comparison(t, op, lambda node: size_of(node, pattern))
+        check(size_of(size, pattern))
+        return pos
+
+    def same_char(t):
+        sub, letter = comparison(t, "==", lambda node: node.type == "subscript_expression")
+        check(
+            ident(letter) == c
+            and sub.type == "subscript_expression"
+            and ident(part(sub, "argument")) == pattern
+        )
+        check(ident(one(part(sub, "indices"))) == index)
+
+    if len(body) == 2:
+        same_char(left)
+        pos = at_end(right, "==")
+        check(pos.type == "update_expression" and part(pos, "operator").start_byte == pos.start_byte)
+        check(assignment(pos) == (index, "+=", None) and env_zero(returned(then[0])))
+        return False
+    check(len(body) == 3)
+    pos, size = comparison(left, "<")
+    check(ident(pos) == index and size_of(size, pattern))
+    same_char(right)
+    check(assignment(then[0]) == (index, "+=", None))
+    last, reject = conditional(body[2])
+    check(len(reject) == 1 and env_zero(returned(reject[0])))
+    op = text(part(last, "operator"))
+    check(op in ("==", "!=") and ident(at_end(last, op)) == index)
+    return op == "!="
 
 
 class Reader:
@@ -656,37 +729,65 @@ class Reader:
             self.reduce(base[:-1], {**env, **lifted}, ans, initial)
         return self.finish(Decision(self.n))
 
-    def words(self, steps, s, selfname, env):
-        check(len(steps) in (3, 5) and self.s.kind == "modular")
-        loop = steps[0]
+    def pattern_checks(self, loop, s, env, terminal):
         check(loop.type == "for_range_loop")
-        field = self.field(part(loop, "right"))
-        col = self.s.fields[field]
-        check(col["type"] == "array" and col["element"]["type"] == "word")
+        source = part(loop, "right")
+        many = source.type != "initializer_list"
+        fields = [self.field(source)] if many else [self.field(x) for x in nodes(source)]
+        check(fields)
+        for name in fields:
+            col = self.s.fields[name]
+            check(
+                (col["type"] == "array" and col["element"]["type"] == "word")
+                if many
+                else col["type"] == "string"
+            )
         decl = part(loop, "declarator")
         a = ident(one(decl) if decl.type == "reference_declarator" else decl)
         check(a != s)
+        body = statements(part(loop, "body"))
+        if len(body) in (2, 3):
+            ty, index, zero = declaration(body[0])
+            check(ty in ("int", "auto", "size_t") and self.expr(zero, env) == 0 and index not in (s, a))
+            required = cursor_check(body, s, a, index, lambda node: self.expr(node, env) == 0)
+            check(terminal or not required)
+            return [Pattern(k, many, required, True) for k in fields]
         test, then = conditional(one_body(part(loop, "body")))
-        fn_name = ".contains"
-        if test.type == "binary_expression":
-            check(
-                text(part(test, "operator")) == "!="
-                and text(part(test, "right")) in ("string::npos", "std::string::npos")
-            )
-            test = part(test, "left")
-            fn_name = ".find"
-        fn, args = call(test)
-        check(fn == s + fn_name and len(args) == 1 and ident(args[0]) == a)
         check(len(then) == 1 and self.expr(returned(then[0]), env) == 0)
-        test, then = conditional(steps[1])
-        check(test.type == "binary_expression" and text(part(test, "operator")) == "==")
-        lhs, rhs = part(test, "left"), part(test, "right")
-        sizes = (s + ".size()", "int(" + s + ".size())")
-        if "".join(text(lhs).split()) in sizes:
-            lhs, rhs = rhs, lhs
-        self.size(self.expr(lhs, env))
-        check("".join(text(rhs).split()) in sizes)
-        check(len(then) == 1 and self.expr(returned(then[0]), env) == 1)
+        required = False
+        method = ".contains"
+        if test.type == "unary_expression":
+            check(text(part(test, "operator")) == "!")
+            required = True
+            test = unwrap(part(test, "argument"))
+        elif test.type == "binary_expression":
+            cmp = text(part(test, "operator"))
+            check(cmp in ("!=", "=="))
+            npos = ("string::npos", "std::string::npos")
+            sentinel, test = comparison(test, cmp, lambda node: text(node) in npos)
+            check(text(sentinel) in npos)
+            required = cmp == "=="
+            method = ".find"
+        fn, args = call(test)
+        check(fn == s + method and len(args) == 1 and ident(args[0]) == a)
+        # A missing match on a proper prefix may still appear later.
+        check(terminal or not required)
+        return [Pattern(k, many, required) for k in fields]
+
+    def words(self, steps, s, selfname, env):
+        check(self.s.kind == "modular")
+        patterns = []
+        while steps and steps[0].type == "for_range_loop":
+            patterns.extend(self.pattern_checks(steps[0], s, env, False))
+            steps = steps[1:]
+        check(len(steps) in (2, 4))
+        test, then = conditional(steps[0])
+        size, limit = comparison(test, "==", lambda node: size_of(node, s))
+        check(size_of(size, s))
+        self.size(self.expr(limit, env))
+        for loop in then[:-1]:
+            patterns.extend(self.pattern_checks(loop, s, env, True))
+        check(patterns and self.expr(returned(then[-1]), env) == 1)
         v = unwrap(returned(steps[-1]))
         check(
             v.type == "binary_expression"
@@ -711,17 +812,18 @@ class Reader:
             check(re.fullmatch(r"""["'][a-zA-Z0-9]["']""", letter))
             return (letter[1],)
 
-        if len(steps) == 3:
+        if len(steps) == 2:
             alphabet = letters(part(v, "left"))
         else:
-            ty, total, zero = declaration(steps[2])
+            ty, total, zero = declaration(steps[1])
             check(
                 ty in ("int", "longlong", "Answer")
                 and self.expr(zero, env) == 0
                 and ident(part(v, "left")) == total
             )
-            loop = steps[3]
+            loop = steps[2]
             check(loop.type == "for_statement")
+            check(ty != "int" or self.s.output["modulus"] <= 2**31 // 62)
             ty, c, start = declaration(part(loop, "initializer"))
             check(ty in ("char", "int", "auto") and c not in (s, total, selfname, self.input))
             test = unwrap(part(loop, "condition"))
@@ -729,8 +831,14 @@ class Reader:
             check(cmp in ("<", "<=") and ident(part(test, "left")) == c)
             check(assignment(part(loop, "update")) == (c, "+=", None))
             lo, hi = text(start), text(part(test, "right"))
-            check(all(re.fullmatch("'[A-Za-z0-9]'", t) for t in (lo, hi)))
-            alphabet = tuple(map(chr, range(ord(lo[1]), ord(hi[1]) + int(cmp == "<="))))
+
+            def character(t):
+                if re.fullmatch("'[A-Za-z0-9]'", t):
+                    return ord(t[1])
+                check(re.fullmatch("[1-9][0-9]{0,2}", t) and int(t) <= 127)
+                return int(t)
+
+            alphabet = tuple(map(chr, range(character(lo), character(hi) + int(cmp == "<="))))
             k, action, rhs = assignment(one_body(part(loop, "body")))
             check(k == total and action == "+=" and rhs)
             f, args = call(rhs)
@@ -746,7 +854,7 @@ class Reader:
             and 2 <= len(alphabet) <= 62
             and all(c.isalnum() for c in alphabet)
         )
-        return ChoiceIR(Decision(self.n, "word", alphabet=alphabet), "count", 0, forbidden=(field,))
+        return ChoiceIR(Decision(self.n, "word", alphabet=alphabet), "count", 0, patterns=tuple(patterns))
 
 
 def one_body(node):

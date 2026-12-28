@@ -10,9 +10,9 @@ Answer solve(const Input& x) {
 
     // 距離が 1 増えたときの変化量と、現在の値を一緒に持つ。
     using Wide = __int128_t;
-    struct State { Wide value, slope; };
-    auto local = [&](int v) -> State { return {@BIAS@, @SLOPE@}; };
-    auto shift = [](State a, long long w) -> State { return {a.value+w*a.slope, a.slope}; };
+    struct State { Wide value, slope; @ID@ };
+    auto local = [&](int v) -> State { return {@BIAS@, @SLOPE@@INIT@}; };
+    auto shift = [](State a, long long w) -> State { return {a.value+w*a.slope, a.slope@COPY@}; };
     auto merge = [](State a,State b) -> State { @MERGE@ };
 
     vector<int> order{0}, parent(n,-1);
@@ -42,7 +42,7 @@ Answer solve(const Input& x) {
             prefix.push_back(rest);
             rest=merge(rest,shift(down[u],w));
         }
-        values[v]=(@READ@).value;
+        values[v]=(@READ@).@VALUE@;
         State right=local(v);
         for(auto [u,w]:g[v]|views::reverse) if(u!=parent[v]) {
             up[u]=shift(merge(prefix.back(),right),w);

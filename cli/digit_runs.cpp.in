@@ -1,0 +1,53 @@
+Answer solve(const Input& x){
+    int stride=@STRIDE,need=@LENGTH,threshold=@THRESHOLD;
+    constexpr int score[]={@SCORES};
+    constexpr int cap=@CAP,limit=@LIMIT;
+    // 指定の剰余に属する数だけを取り出し、先頭・末尾・区間内の最長連続長を保つ。
+    struct Summary{int size,pre,suf,best;};
+    auto identity=[](){return Summary{};};
+    auto leaf=[&](int s){
+        if(s%stride)return identity();
+        int ok=s/stride==0;
+        return Summary{1,ok,ok,ok};
+    };
+    auto join=[&](Summary a,Summary b){
+        return Summary{
+            min(limit,a.size+b.size),
+            a.pre==a.size?min(limit,a.size+b.pre):a.pre,
+            b.suf==b.size?min(limit,b.size+a.suf):b.suf,
+            min(limit,max({a.best,b.best,a.suf+b.pre}))};
+    };
+    array<int,@HEIGHT> shift;
+    shift[0]=1%stride;
+    for(int i=1;i<@HEIGHT;++i)shift[i]=shift[i-1]*@BASE%stride;
+    auto advance_state=[&](int s,int d,int h){
+        int r=(s%stride+@BASE*stride-d*shift[h])%stride;
+        return max(0,s/stride-score[d])*stride+r;
+    };
+    @TABLE
+    static map<int,vector<vector<Summary>>> cache;
+    auto& table=cache[stride];
+    if(table.empty())table=build();
+    // 必要な長さに初めて達する区間にだけ降りて、先頭の値を求める。
+    long long ans=LLONG_MAX;
+    for(int r=0;r<stride;++r){
+        int s=threshold*stride+r;
+        if(table[levels-1][s].best<need)continue;
+        long long left=0;
+        Summary before{};
+        for(int h=levels-2;h>=0;--h){
+            for(int d=0;d<radix;++d){
+                int next=advance_state(s,d,h);
+                auto acc=join(before,table[h][next]);
+                if(acc.best>=need){
+                    left=left*radix+d;
+                    s=next;
+                    break;
+                }
+                before=acc;
+            }
+        }
+        ans=min(ans,left-1LL*(need-1)*stride);
+    }
+    return ans;
+}

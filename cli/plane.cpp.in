@@ -1,0 +1,40 @@
+#include <atcoder/modint>
+
+Answer solve(const Input& x) {
+    using Mint=atcoder::static_modint<$mod>;
+    using Point=pair<long long,long long>;
+    constexpr int D=$d;
+    constexpr array<int,D> weight={$kernel};
+    int n=x.$n;
+    vector<Point> points;
+    for(auto p:x.$points) points.emplace_back(p.$x,p.$y);
+    sort(points.begin(),points.end());
+    auto cross=[](Point a,Point b,Point c){
+        return (b.first-a.first)*(c.second-a.second)-(b.second-a.second)*(c.first-a.first);
+    };
+    vector<Mint> inner(n+1,1);
+    for(int i=1;i<=n;++i) inner[i]=inner[i-1]*$inner;
+    Mint ans=0;
+    for(int root=0;root+2<n;++root){
+        // 辞書順最小の点を固定し、その点から見た偏角で残りを並べる。
+        Point o=points[root];
+        vector<Point> p(points.begin()+root+1,points.end());
+        sort(p.begin(),p.end(),[&](Point a,Point b){return cross(o,a,b)>0;});
+        int m=p.size();
+        vector dp(m,vector<array<Mint,D>>(m));
+        // 最後の辺と、面積の二倍を D で割った余りごとに凸多角形を数える。
+        for(int j=0;j<m;++j) for(int k=j+1;k<m;++k){
+            int count=0;
+            for(int i=j+1;i<k;++i) if(cross(p[j],p[k],p[i])>0) ++count;
+            int area=cross(o,p[j],p[k])%D;
+            auto& next=dp[j][k];
+            next[area]=inner[count];
+            // 左折する辺だけをつなぐ。追加した三角形の内部の点は独立に選べる。
+            Mint scale=inner[count]*$vertex;
+            for(int i=0;i<j;++i) if(cross(p[i],p[j],p[k])>0)
+                for(int a=0;a<D;++a) next[(a+area)%D]+=dp[i][j][a]*scale;
+            for(int a=0;a<D;++a) ans+=next[a]*weight[a];
+        }
+    }
+    return ans.val();
+}
